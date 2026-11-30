@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "access-control",
+    "contracts/demo",
+]
+
+[workspace.dependencies]
+soroban-sdk = { version = "=30.0.0" }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

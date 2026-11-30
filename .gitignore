@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+
+# Node.js (not used but common in adjacent tooling)
+node_modules/
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment files
+.env
+.env.local

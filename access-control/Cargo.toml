@@ -1,0 +1,18 @@
+[package]
+name = "soroban-access-control"
+version = "0.1.0"
+edition = "2021"
+description = "Roles, emergency pause, and two-step ownership transfer for Soroban smart contracts."
+license = "MIT"
+
+[features]
+testutils = ["soroban-sdk/testutils"]
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { version = "=30.0.0", features = ["testutils"] }
