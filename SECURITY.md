@@ -2,6 +2,23 @@
 
 ## Threat model
 
+### Initialisation front-running (fixed)
+
+If a contract exposes a public `init` function, anyone watching the network
+can call it in a transaction that arrives before the deployer's transaction.
+They become the owner of a contract they did not deploy.
+
+This library prevents the attack in two ways:
+
+1. `ac::init` calls `owner.require_auth()`. The named owner must sign the
+   transaction, so a third party cannot name themselves.
+2. The demo contract uses `__constructor` instead of a public `init`. A
+   constructor runs atomically inside the deployment transaction; no other
+   transaction can be inserted between deployment and initialisation.
+
+**Do not add a separate public `init` function to a contract that uses this
+library.** Use `__constructor`.
+
 ### What a caller can do
 
 - Call any public function on a contract that uses this library.
@@ -45,8 +62,12 @@ There is no recovery mechanism. If the owner address becomes inaccessible:
 ### Known limits
 
 - Role entries in persistent storage expire if `bump_role` is never called.
-  Expiry removes the entry but does not cause incorrect behaviour for future
-  calls; it means the role is effectively gone.
+  `bump_role` now extends the member entry, the count entry, and the admin-role
+  entry (if set). Expiry removes entries but does not cause incorrect behaviour
+  for future calls; it means the role is effectively gone.
+- Instance storage (`Owner`, `Paused`, pending transfer) also expires if
+  `bump_instance` is never called. The host contract is responsible for keeping
+  its instance alive.
 - There is no enumeration of role members on-chain. Membership information
   must come from events or an indexer.
 - This library has not been professionally audited. It is not recommended for

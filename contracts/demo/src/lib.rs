@@ -5,6 +5,13 @@
 //! It wires up all library functions and adds one protected business function,
 //! `set_value`, which requires the caller to be either the owner or an
 //! `operator`, and requires the contract to be unpaused.
+//!
+//! ## Initialisation
+//!
+//! This contract uses `__constructor` for initialisation. The constructor runs
+//! atomically inside the deployment transaction, so nobody can call it before
+//! the deployer and claim ownership. Do not add a separate public `init`
+//! function; that pattern is vulnerable to front-running.
 
 #![cfg_attr(target_family = "wasm", no_std)]
 
@@ -36,11 +43,15 @@ pub struct AccessDemo;
 #[contractimpl]
 impl AccessDemo {
     // -----------------------------------------------------------------------
-    // Initialisation
+    // Initialisation via constructor
     // -----------------------------------------------------------------------
 
-    /// Initialises the contract. May only be called once.
-    pub fn init(env: Env, owner: Address) -> Result<(), ac::AccessError> {
+    /// Constructor: sets the owner atomically at deployment time.
+    ///
+    /// Because this runs inside the deployment transaction, no other
+    /// transaction can call it first. The owner must authorise the call via
+    /// `owner.require_auth()` inside `ac::init`.
+    pub fn __constructor(env: Env, owner: Address) -> Result<(), ac::AccessError> {
         ac::init(&env, &owner)
     }
 
@@ -142,12 +153,21 @@ impl AccessDemo {
     }
 
     // -----------------------------------------------------------------------
-    // Role TTL
+    // Role TTL and instance TTL
     // -----------------------------------------------------------------------
 
     /// Extends the TTL of an existing role entry. Anyone may call this.
     pub fn bump_role(env: Env, role: Symbol, account: Address) -> Result<(), ac::AccessError> {
         ac::bump_role(&env, &role, &account)
+    }
+
+    /// Extends the TTL of the contract instance storage.
+    ///
+    /// The library's owner, pause flag, and pending-transfer state all live in
+    /// instance storage, which expires if not refreshed. Call this periodically.
+    /// Anyone may call this.
+    pub fn bump_instance(env: Env) {
+        ac::bump_instance(&env)
     }
 
     // -----------------------------------------------------------------------
