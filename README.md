@@ -83,7 +83,7 @@ You need Rust with the `wasm32v1-none` target (the repo pins the toolchain in `r
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-cargo build --target wasm32v1-none --release --locked
+STELLAR_CLI_VERSION=30.0.0 cargo build --target wasm32v1-none --release --locked -p soroban-access-demo
 bash scripts/check_claims.sh
 ```
 

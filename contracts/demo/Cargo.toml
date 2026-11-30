@@ -1,0 +1,17 @@
+[package]
+name = "soroban-access-demo"
+version = "0.1.0"
+edition = "2021"
+description = "Demo contract showing soroban-access-control in a typical integration."
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+soroban-access-control = { path = "../../access-control" }
+
+[dev-dependencies]
+soroban-sdk = { version = "=30.0.0", features = ["testutils"] }
+soroban-access-control = { path = "../../access-control", features = ["testutils"] }
