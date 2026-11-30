@@ -17,12 +17,15 @@ use soroban_access_control::{
         OwnershipAccepted, OwnershipCancelled, OwnershipTransferStarted, Paused, RoleAdminSet,
         RoleGranted, RoleRenounced, RoleRevoked, Unpaused,
     },
-    AccessError,
+    keys::AcKey,
+    AccessError, ROLE_TTL_EXTEND_TO, ROLE_TTL_THRESHOLD,
 };
 use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
 use soroban_sdk::{
     contract, contractimpl,
-    testutils::{Address as _, Events as _, Ledger as _},
+    testutils::{
+        storage::Instance as _, storage::Persistent as _, Address as _, Events as _, Ledger as _,
+    },
     Address, Env, Event as _, IntoVal, Symbol,
 };
 
@@ -1305,84 +1308,487 @@ fn test_ownership_cancelled_event() {
 }
 
 // ---------------------------------------------------------------------------
-// Archival / bump_role tests
+// Archival / TTL tests
+//
+// These tests read the actual TTL values from storage using the testutils-only
+// `get_ttl` method (soroban-sdk 30, testutils::storage::{Persistent,Instance}).
+// TTL must be read from inside `env.as_contract()` because storage handles
+// are contract-scoped.
+//
+// Key constants:
+//   ROLE_TTL_THRESHOLD  = 100_800  (~7 days)
+//   ROLE_TTL_EXTEND_TO  = 2_073_600 (~1 year)
+//   INSTANCE_TTL_EXTEND_TO = 2_073_600 (same value)
+//
+// Default test-env ledger info (from soroban_sdk::testutils::default_ledger_info):
+//   sequence_number      = 0
+//   max_entry_ttl        = 6_312_000
+//   min_persistent_ttl   = 4_096
+//
+// After grant at sequence 0, live_until = 0 + 2_073_600 = 2_073_600.
+// Advance to S = 1_972_801: remaining TTL = 2_073_600 − 1_972_801 = 99_799
+// which is below ROLE_TTL_THRESHOLD (100_800), so a bump will trigger.
+// After bump at S: live_until = S + 2_073_600 = 4_046_401, TTL = 2_073_600.
+//
+// SDK 30 auto-restores archived entries when accessed past their TTL, so
+// entries are never permanently unreadable in tests. This means we cannot
+// directly show "expired entry returns None". We use get_ttl() to prove
+// extensions instead.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn test_bump_role_extends_ttl() {
-    let (env, client, owner) = setup_inited();
-    let member = Address::generate(&env);
-    client
-        .mock_all_auths()
-        .grant_role(&owner, &operator_sym(&env), &member);
-    // bump_role should succeed for an existing member
-    client.bump_role(&operator_sym(&env), &member);
-    // Member still has the role
-    assert!(client.has_role(&operator_sym(&env), &member));
-}
+/// Ledger sequence at which the initial TTL (2_073_600 from sequence 0) falls
+/// just below ROLE_TTL_THRESHOLD (100_800). At this sequence:
+///   remaining TTL = 2_073_600 − 1_972_801 = 99_799  < 100_800  ✓
+const SEQ_BELOW_THRESHOLD: u32 = 1_972_801;
 
-/// After bump_role, the member entry, count entry, and admin entry all have
-/// extended TTL (we verify by checking that bump_role succeeds and all
-/// reads still work after advancing the ledger).
+// ---------------------------------------------------------------------------
+// Task 1-1: bump_role extends the RoleMember entry TTL.
+//
+// Proves: bump_role raises the member entry TTL from below-threshold to
+// ROLE_TTL_EXTEND_TO when it was previously below the threshold.
+// ---------------------------------------------------------------------------
 #[test]
-fn test_bump_role_extends_all_associated_keys() {
+fn test_bump_role_member_ttl_increases() {
     let (env, client, owner) = setup_inited();
     let member = Address::generate(&env);
     let role = operator_sym(&env);
+    let member_key = AcKey::RoleMember(role.clone(), member.clone());
 
-    // Set an admin role so AcKey::RoleAdminOf is present.
+    // Grant at sequence 0; live_until = 2_073_600.
+    client.mock_all_auths().grant_role(&owner, &role, &member);
+
+    // Confirm initial TTL = ROLE_TTL_EXTEND_TO at sequence 0.
+    env.as_contract(&client.address, || {
+        let ttl = env.storage().persistent().get_ttl(&member_key);
+        assert_eq!(
+            ttl, ROLE_TTL_EXTEND_TO,
+            "after grant, member entry TTL should equal ROLE_TTL_EXTEND_TO"
+        );
+    });
+
+    // Advance ledger so that remaining TTL falls below ROLE_TTL_THRESHOLD.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().persistent().get_ttl(&member_key);
+        // 2_073_600 − 1_972_801 = 99_799
+        assert!(
+            ttl_before < ROLE_TTL_THRESHOLD,
+            "TTL before bump ({ttl_before}) should be below ROLE_TTL_THRESHOLD ({ROLE_TTL_THRESHOLD})"
+        );
+    });
+
+    // Call bump_role; this should extend the TTL to ROLE_TTL_EXTEND_TO.
+    client.bump_role(&role, &member);
+
+    // Proves: after bump_role, member entry TTL equals ROLE_TTL_EXTEND_TO.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().persistent().get_ttl(&member_key);
+        assert_eq!(
+            ttl_after, ROLE_TTL_EXTEND_TO,
+            "after bump_role, member entry TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Task 1-2: bump_role also extends the RoleCount entry TTL.
+//
+// Proves: bump_role raises the count entry TTL from below-threshold to
+// ROLE_TTL_EXTEND_TO.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_bump_role_count_ttl_increases() {
+    let (env, client, owner) = setup_inited();
+    let member = Address::generate(&env);
+    let role = operator_sym(&env);
+    let count_key = AcKey::RoleCount(role.clone());
+
+    client.mock_all_auths().grant_role(&owner, &role, &member);
+
+    // Advance so TTL is below threshold.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().persistent().get_ttl(&count_key);
+        assert!(
+            ttl_before < ROLE_TTL_THRESHOLD,
+            "count TTL before bump ({ttl_before}) must be below ROLE_TTL_THRESHOLD"
+        );
+    });
+
+    client.bump_role(&role, &member);
+
+    // Proves: RoleCount TTL was extended by bump_role.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().persistent().get_ttl(&count_key);
+        assert_eq!(
+            ttl_after, ROLE_TTL_EXTEND_TO,
+            "after bump_role, RoleCount TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Task 1-3a: bump_role extends the RoleAdminOf entry TTL when an admin was set.
+//
+// Proves: when RoleAdminOf exists, bump_role raises its TTL to ROLE_TTL_EXTEND_TO.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_bump_role_admin_entry_ttl_increases_when_admin_set() {
+    let (env, client, owner) = setup_inited();
+    let member = Address::generate(&env);
+    let role = operator_sym(&env);
+    let admin_key = AcKey::RoleAdminOf(role.clone());
+
+    // Set an admin role so RoleAdminOf is present.
     client
         .mock_all_auths()
         .set_role_admin(&owner, &role, &admin_sym(&env));
     client.mock_all_auths().grant_role(&owner, &role, &member);
 
-    // Advance the ledger by a large amount (beyond threshold, within extend-to).
-    // We can't directly read TTL in tests, but we verify bump_role succeeds
-    // and that all associated data is still accessible.
-    env.ledger().set_sequence_number(200_000);
+    // Advance so all TTLs are below threshold.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().persistent().get_ttl(&admin_key);
+        assert!(
+            ttl_before < ROLE_TTL_THRESHOLD,
+            "admin entry TTL before bump ({ttl_before}) must be below ROLE_TTL_THRESHOLD"
+        );
+    });
 
-    // bump_role should succeed (member still exists after simulated TTL pressure).
     client.bump_role(&role, &member);
 
-    // All data still accessible.
-    assert!(client.has_role(&role, &member));
-    assert_eq!(client.role_member_count(&role), 1);
+    // Proves: RoleAdminOf TTL was extended.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().persistent().get_ttl(&admin_key);
+        assert_eq!(
+            ttl_after, ROLE_TTL_EXTEND_TO,
+            "after bump_role, RoleAdminOf TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
 }
 
+// ---------------------------------------------------------------------------
+// Task 1-3b: bump_role does not create a RoleAdminOf entry when none was set.
+//
+// Proves: when no admin role was set, bump_role succeeds and no RoleAdminOf
+// key exists afterwards.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_bump_role_no_admin_entry_when_none_set() {
+    let (env, client, owner) = setup_inited();
+    let member = Address::generate(&env);
+    let role = operator_sym(&env);
+    let admin_key = AcKey::RoleAdminOf(role.clone());
+
+    // Grant without setting any admin role.
+    client.mock_all_auths().grant_role(&owner, &role, &member);
+    client.bump_role(&role, &member);
+
+    // Proves: no RoleAdminOf entry was created.
+    env.as_contract(&client.address, || {
+        let exists: Option<Symbol> = env.storage().persistent().get(&admin_key);
+        assert!(
+            exists.is_none(),
+            "bump_role must not create a RoleAdminOf entry when none existed"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Task 1-4: bump_role on a non-member returns RoleNotFound; nothing is created.
+// ---------------------------------------------------------------------------
 #[test]
 fn test_bump_role_on_non_member_does_not_create() {
     let (env, client, _owner) = setup_inited();
     let non_member = Address::generate(&env);
-    let result = client.try_bump_role(&operator_sym(&env), &non_member);
+    let role = operator_sym(&env);
+
+    let result = client.try_bump_role(&role, &non_member);
     assert_eq!(result, Err(Ok(AccessError::RoleNotFound)));
-    assert!(!client.has_role(&operator_sym(&env), &non_member));
+    assert!(!client.has_role(&role, &non_member));
+
+    // Proves: no member, count, or admin entry was created.
+    let member_key = AcKey::RoleMember(role.clone(), non_member.clone());
+    let count_key = AcKey::RoleCount(role.clone());
+    let admin_key = AcKey::RoleAdminOf(role.clone());
+    env.as_contract(&client.address, || {
+        assert!(
+            env.storage()
+                .persistent()
+                .get::<_, bool>(&member_key)
+                .is_none(),
+            "RoleMember entry must not be created for non-member"
+        );
+        assert!(
+            env.storage()
+                .persistent()
+                .get::<_, u32>(&count_key)
+                .is_none(),
+            "RoleCount entry must not be created for non-member"
+        );
+        assert!(
+            env.storage()
+                .persistent()
+                .get::<_, Symbol>(&admin_key)
+                .is_none(),
+            "RoleAdminOf entry must not be created for non-member"
+        );
+    });
 }
 
-/// After grant then revoke, the count entry has an extended TTL from decrement_count.
+// ---------------------------------------------------------------------------
+// Task 1-5a: revoke_role extends the RoleCount TTL (via decrement_count).
+//
+// Proves: after grant + advance-below-threshold + revoke, the RoleCount TTL
+// equals ROLE_TTL_EXTEND_TO.
+// ---------------------------------------------------------------------------
 #[test]
-fn test_grant_then_revoke_count_ttl_extended() {
+fn test_revoke_role_extends_count_ttl() {
     let (env, client, owner) = setup_inited();
     let member = Address::generate(&env);
     let role = operator_sym(&env);
+    let count_key = AcKey::RoleCount(role.clone());
 
     client.mock_all_auths().grant_role(&owner, &role, &member);
+
+    // Advance so the count entry TTL is below threshold.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().persistent().get_ttl(&count_key);
+        assert!(
+            ttl_before < ROLE_TTL_THRESHOLD,
+            "count TTL before revoke ({ttl_before}) must be below ROLE_TTL_THRESHOLD"
+        );
+    });
+
     client.mock_all_auths().revoke_role(&owner, &role, &member);
 
-    // Count is 0 but the key was written (and TTL extended) during decrement.
-    // Verify by advancing ledger and checking count is still readable.
-    env.ledger().set_sequence_number(100_000);
-    assert_eq!(client.role_member_count(&role), 0);
+    // Proves: decrement_count extended the count TTL to ROLE_TTL_EXTEND_TO.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().persistent().get_ttl(&count_key);
+        assert_eq!(
+            ttl_after, ROLE_TTL_EXTEND_TO,
+            "after revoke_role, RoleCount TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
 }
 
-/// bump_instance extends the instance storage TTL.
+// ---------------------------------------------------------------------------
+// Task 1-5b: renounce_role extends the RoleCount TTL (via decrement_count).
+//
+// Proves: after grant + advance-below-threshold + renounce, the RoleCount TTL
+// equals ROLE_TTL_EXTEND_TO.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_renounce_role_extends_count_ttl() {
+    let (env, client, owner) = setup_inited();
+    let member = Address::generate(&env);
+    let role = operator_sym(&env);
+    let count_key = AcKey::RoleCount(role.clone());
+
+    client.mock_all_auths().grant_role(&owner, &role, &member);
+
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().persistent().get_ttl(&count_key);
+        assert!(
+            ttl_before < ROLE_TTL_THRESHOLD,
+            "count TTL before renounce ({ttl_before}) must be below ROLE_TTL_THRESHOLD"
+        );
+    });
+
+    client.mock_all_auths().renounce_role(&member, &role);
+
+    // Proves: decrement_count extended the count TTL to ROLE_TTL_EXTEND_TO.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().persistent().get_ttl(&count_key);
+        assert_eq!(
+            ttl_after, ROLE_TTL_EXTEND_TO,
+            "after renounce_role, RoleCount TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Task 1-6: set_role_admin extends the RoleAdminOf TTL.
+//
+// Proves: after advance-below-threshold + set_role_admin, the RoleAdminOf TTL
+// equals ROLE_TTL_EXTEND_TO.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_set_role_admin_extends_ttl() {
+    let (env, client, owner) = setup_inited();
+    let role = operator_sym(&env);
+    let admin_key = AcKey::RoleAdminOf(role.clone());
+
+    // First set_role_admin creates the entry at sequence 0 with TTL = 2_073_600.
+    client
+        .mock_all_auths()
+        .set_role_admin(&owner, &role, &admin_sym(&env));
+
+    env.as_contract(&client.address, || {
+        let ttl = env.storage().persistent().get_ttl(&admin_key);
+        assert_eq!(
+            ttl, ROLE_TTL_EXTEND_TO,
+            "after set_role_admin, RoleAdminOf TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
+
+    // Advance so the entry TTL falls below threshold.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().persistent().get_ttl(&admin_key);
+        assert!(
+            ttl_before < ROLE_TTL_THRESHOLD,
+            "admin entry TTL before second set_role_admin ({ttl_before}) must be below threshold"
+        );
+    });
+
+    // Second call to set_role_admin; this extends the TTL again.
+    client
+        .mock_all_auths()
+        .set_role_admin(&owner, &role, &pauser_sym(&env));
+
+    // Proves: set_role_admin extended RoleAdminOf TTL to ROLE_TTL_EXTEND_TO.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().persistent().get_ttl(&admin_key);
+        assert_eq!(
+            ttl_after, ROLE_TTL_EXTEND_TO,
+            "after set_role_admin, RoleAdminOf TTL must equal ROLE_TTL_EXTEND_TO"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Task 1-7: bump_instance extends the instance storage TTL.
+//
+// Proves: after advance-below-threshold + bump_instance, the instance TTL
+// equals INSTANCE_TTL_EXTEND_TO (which equals ROLE_TTL_EXTEND_TO = 2_073_600).
+// ---------------------------------------------------------------------------
 #[test]
 fn test_bump_instance_extends_ttl() {
-    let (_env, client, _owner) = setup_inited();
-    // bump_instance must succeed without error. We verify it is callable and
-    // that the contract is still usable after calling it.
+    let (env, client, _owner) = setup_inited();
+
+    // Confirm initial instance TTL at sequence 0.
+    // The instance was created by the constructor but not explicitly bumped.
+    // The min_persistent_entry_ttl is 4_096, which is the floor. The instance
+    // is created with that floor, not with INSTANCE_TTL_EXTEND_TO. We call
+    // bump_instance first to bring it to INSTANCE_TTL_EXTEND_TO.
     client.bump_instance();
-    // Contract still works after bump.
-    assert!(!client.is_paused());
+
+    env.as_contract(&client.address, || {
+        let ttl = env.storage().instance().get_ttl();
+        assert_eq!(
+            ttl,
+            soroban_access_control::INSTANCE_TTL_EXTEND_TO,
+            "after bump_instance at sequence 0, instance TTL must equal INSTANCE_TTL_EXTEND_TO"
+        );
+    });
+
+    // Advance so instance TTL falls below INSTANCE_TTL_THRESHOLD.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    env.as_contract(&client.address, || {
+        let ttl_before = env.storage().instance().get_ttl();
+        assert!(
+            ttl_before < soroban_access_control::INSTANCE_TTL_THRESHOLD,
+            "instance TTL before bump ({ttl_before}) must be below INSTANCE_TTL_THRESHOLD"
+        );
+    });
+
+    client.bump_instance();
+
+    // Proves: bump_instance raised the instance TTL to INSTANCE_TTL_EXTEND_TO.
+    env.as_contract(&client.address, || {
+        let ttl_after = env.storage().instance().get_ttl();
+        assert_eq!(
+            ttl_after,
+            soroban_access_control::INSTANCE_TTL_EXTEND_TO,
+            "after bump_instance, instance TTL must equal INSTANCE_TTL_EXTEND_TO"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Task 1-8: Does the test environment model entry expiry?
+//
+// SDK 30 (protocol 23+) introduced automatic entry restoration. When a
+// persistent entry's TTL expires and an invocation touches it, the SDK
+// auto-restores it to min_persistent_entry_ttl. This means entries never
+// become permanently unreadable in the test environment.
+//
+// Evidence: soroban-sdk-30.0.0/src/_migrating/v23_archived_testing.rs states:
+//   "In SDK 23 `res` is Ok(123) because the entry is automatically restored."
+// and:
+//   "Accessing archived persistent entries in tests no longer results in an error."
+//
+// The alternative "sequence with bump_role in time" (item 8b below) works
+// because bump_role before expiry keeps the TTL above zero without relying on
+// auto-restoration.
+// ---------------------------------------------------------------------------
+
+/// Shows that in SDK 30, an entry whose TTL runs out is auto-restored (not
+/// permanently lost) when accessed. We verify this by advancing past the
+/// entry's live-until ledger and confirming the read still succeeds, then
+/// checking that the TTL was reset to min_persistent_entry_ttl − 1.
+#[test]
+fn test_expired_entry_is_auto_restored_not_lost() {
+    let (env, client, owner) = setup_inited();
+    let member = Address::generate(&env);
+    let role = operator_sym(&env);
+    let member_key = AcKey::RoleMember(role.clone(), member.clone());
+
+    // Grant at sequence 0; live_until = 2_073_600.
+    client.mock_all_auths().grant_role(&owner, &role, &member);
+
+    // Advance well past the entry's live_until ledger so it is "expired".
+    // live_until = 2_073_600; we go to 2_073_601.
+    env.ledger().set_sequence_number(2_073_601);
+
+    // The entry auto-restores on access; has_role still returns true.
+    assert!(
+        client.has_role(&role, &member),
+        "auto-restoration: entry should still be accessible after expiry"
+    );
+
+    // After auto-restoration, the TTL is set to min_persistent_entry_ttl − 1
+    // (the entry lives until sequence + min_persistent_entry_ttl, so TTL =
+    // min_persistent_entry_ttl − 1 excluding current ledger).
+    env.as_contract(&client.address, || {
+        let ttl = env.storage().persistent().get_ttl(&member_key);
+        let expected = env.ledger().get().min_persistent_entry_ttl - 1;
+        assert_eq!(
+            ttl, expected,
+            "auto-restored entry TTL must equal min_persistent_entry_ttl − 1"
+        );
+    });
+}
+
+/// Counterpart: calling bump_role before the entry's TTL expires keeps the
+/// role continuously alive. After bump_role at SEQ_BELOW_THRESHOLD, the TTL
+/// is ROLE_TTL_EXTEND_TO — far greater than the min_persistent floor from
+/// auto-restoration. This is the correct operational pattern.
+#[test]
+fn test_bump_role_before_expiry_keeps_full_ttl() {
+    let (env, client, owner) = setup_inited();
+    let member = Address::generate(&env);
+    let role = operator_sym(&env);
+    let member_key = AcKey::RoleMember(role.clone(), member.clone());
+
+    client.mock_all_auths().grant_role(&owner, &role, &member);
+
+    // Advance to below-threshold and bump before the entry expires.
+    env.ledger().set_sequence_number(SEQ_BELOW_THRESHOLD);
+    client.bump_role(&role, &member);
+
+    // Proves: bump_role in time keeps the entry at full ROLE_TTL_EXTEND_TO,
+    // not at the min_persistent floor that auto-restoration would give.
+    env.as_contract(&client.address, || {
+        let ttl = env.storage().persistent().get_ttl(&member_key);
+        assert_eq!(
+            ttl, ROLE_TTL_EXTEND_TO,
+            "bump_role before expiry must extend TTL to ROLE_TTL_EXTEND_TO, not to auto-restore floor"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------

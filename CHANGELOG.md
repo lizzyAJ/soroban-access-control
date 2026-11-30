@@ -174,7 +174,118 @@ caching. The `wasm-build` job fails if the built WASM exceeds 61,440 bytes
 
 ---
 
-## 2025-11-30 — Part 1b: secure initialisation, TTL gaps, honest events
+## 2026-11-30 — Part 1c: TTL tests that read real TTL values
+
+### Why
+
+The four TTL-related tests added in Part 1b did not check TTL at all. They
+either called a function and checked a boolean result, or advanced the ledger
+sequence and read back data — none of them read the actual TTL of a storage
+entry. `docs/claims-audit.md` listed several rows as `test-backed` by those
+tests, but deleting the TTL-extending code from the library would not have
+caused any of them to fail. This part replaces and supplements those tests with
+ones that read real TTL values.
+
+### Task 1 — Tests that read actual TTL
+
+soroban-sdk 30 (testutils) exposes:
+- `env.storage().persistent().get_ttl(&key) -> u32` via `testutils::storage::Persistent`
+- `env.storage().instance().get_ttl() -> u32` via `testutils::storage::Instance`
+
+Both must be called from inside `env.as_contract(&address, || { ... })`.
+TTL is `live_until_ledger − current_sequence`.
+
+The old tests are replaced by the following, each reading TTL before and after
+the relevant call:
+
+- `test_bump_role_member_ttl_increases`: confirms the `RoleMember` entry TTL
+  goes from below-threshold to `ROLE_TTL_EXTEND_TO` after `bump_role`.
+- `test_bump_role_count_ttl_increases`: confirms the `RoleCount` entry TTL
+  does the same.
+- `test_bump_role_admin_entry_ttl_increases_when_admin_set`: confirms the
+  `RoleAdminOf` entry TTL does the same when an admin role was set.
+- `test_bump_role_no_admin_entry_when_none_set`: confirms no `RoleAdminOf`
+  entry is created when none existed before `bump_role`.
+- `test_bump_role_on_non_member_does_not_create`: confirms `RoleNotFound` is
+  returned and no member, count, or admin entry exists afterwards (reads
+  storage directly).
+- `test_revoke_role_extends_count_ttl`: reads count TTL before and after
+  `revoke_role`; proves `decrement_count` extends TTL.
+- `test_renounce_role_extends_count_ttl`: same for `renounce_role`.
+- `test_set_role_admin_extends_ttl`: reads admin-entry TTL before and after
+  `set_role_admin`; proves the `extend_ttl` call in `set_role_admin` works.
+- `test_bump_instance_extends_ttl`: reads instance TTL before and after
+  `bump_instance`; proves the extension reaches `INSTANCE_TTL_EXTEND_TO`.
+- `test_expired_entry_is_auto_restored_not_lost`: documents that in SDK 30 the
+  test environment auto-restores archived entries instead of returning an error
+  (SDK migration guide `v23_archived_testing.rs`). An expired entry is still
+  readable; its TTL resets to `min_persistent_entry_ttl − 1`.
+- `test_bump_role_before_expiry_keeps_full_ttl`: the operationally correct
+  pattern — bump before expiry to stay at `ROLE_TTL_EXTEND_TO` rather than
+  relying on auto-restoration.
+
+The threshold-crossing sequence used: grant at sequence 0 sets
+`live_until = 2_073_600`; advancing to `SEQ_BELOW_THRESHOLD = 1_972_801`
+gives `TTL = 99_799 < ROLE_TTL_THRESHOLD (100_800)`; after bump,
+`TTL = 2_073_600`.
+
+### Task 2 — Mutation checks
+
+Each TTL-related library behaviour was broken in turn; the relevant test
+failed each time; the code was then restored. All seven mutations confirmed:
+
+1. Remove `extend_ttl` for `RoleCount` in `bump_role` → `test_bump_role_count_ttl_increases` FAILS
+2. Remove `extend_ttl` from `decrement_count` → `test_revoke_role_extends_count_ttl` FAILS
+3. Remove `extend_ttl` from `set_role_admin` → `test_set_role_admin_extends_ttl` FAILS
+4. Make `bump_instance` a no-op → `test_bump_instance_extends_ttl` FAILS
+5. Remove `owner.require_auth()` from `ac::init` → `test_init_requires_owner_auth` FAILS
+6. Let `unpause` accept a pauser → `test_pauser_cannot_unpause` FAILS
+7. Emit `RoleGranted` event unconditionally in `grant_role` → `test_grant_role_no_op_emits_no_event` FAILS
+
+`git diff access-control/src/` is empty after all restorations.
+
+### Task 3 — Claims audit updated
+
+Rows updated:
+- Row 14: test name `test_bump_role_extends_ttl` → `test_bump_role_member_ttl_increases`
+- Row 32: test name `test_bump_role_extends_all_associated_keys` → split across
+  `test_bump_role_count_ttl_increases`, `test_bump_role_admin_entry_ttl_increases_when_admin_set`,
+  `test_bump_role_no_admin_entry_when_none_set`
+- Row 35: test name `test_grant_then_revoke_count_ttl_extended` → split across
+  `test_revoke_role_extends_count_ttl`, `test_renounce_role_extends_count_ttl`
+- Row 44: rephrased from "Instance storage expires without bump_instance" to
+  describe what the library code does (the library never extends instance TTL
+  automatically; `bump_instance` does). Still `test-backed` by `test_bump_instance_extends_ttl`.
+- Row 59: updated test names to match the three `bump_role` TTL tests above.
+New rows added: 62 (`set_role_admin` extends TTL), 63 (auto-restore behaviour),
+64 (bump before expiry keeps full TTL).
+
+Old snapshot files for the three deleted tests removed.
+
+### Test totals
+
+**83 tests** (82 in `contracts/demo/src/test.rs` + 1 in
+`contracts/demo/tests/readme_example.rs`). All pass.
+
+Tests added (net new names):
+- `test_bump_role_member_ttl_increases` (replaces `test_bump_role_extends_ttl`)
+- `test_bump_role_count_ttl_increases` (replaces part of `test_bump_role_extends_all_associated_keys`)
+- `test_bump_role_admin_entry_ttl_increases_when_admin_set` (replaces part of same)
+- `test_bump_role_no_admin_entry_when_none_set` (replaces part of same; also replaces `test_bump_role_on_non_member_does_not_create`'s weaker half)
+- `test_revoke_role_extends_count_ttl` (replaces `test_grant_then_revoke_count_ttl_extended`)
+- `test_renounce_role_extends_count_ttl` (new)
+- `test_set_role_admin_extends_ttl` (new)
+- `test_bump_instance_extends_ttl` (name kept; content replaced to read real TTL)
+- `test_expired_entry_is_auto_restored_not_lost` (new; documents SDK behaviour)
+- `test_bump_role_before_expiry_keeps_full_ttl` (new)
+
+Tests removed: `test_bump_role_extends_ttl`, `test_bump_role_extends_all_associated_keys`,
+`test_grant_then_revoke_count_ttl_extended` (all replaced by stronger tests above).
+
+### WASM size
+
+**29,587 bytes** — unchanged from Part 1b. The new tests are `#[cfg(test)]`
+only and do not affect the release WASM.
 
 ### Task 1 — Secure initialisation (`ac::init` + `__constructor`)
 

@@ -28,7 +28,7 @@ Statuses:
 | 11 | The owner can cancel a pending transfer | `access-control/src/ownership.rs` `cancel_ownership_transfer()` | `test_cancel_ownership_transfer` | test-backed |
 | 12 | A new transfer replaces the old pending one | `access-control/src/ownership.rs` | `test_new_transfer_replaces_old_pending` | test-backed |
 | 13 | Every change emits an event | `access-control/src/events.rs` | `test_role_granted_event`, `test_role_revoked_event`, `test_role_renounced_event`, `test_role_admin_set_event`, `test_paused_event`, `test_unpaused_event`, `test_ownership_transfer_started_event`, `test_ownership_accepted_event`, `test_ownership_cancelled_event` | test-backed |
-| 14 | `bump_role` extends TTL for an existing member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_extends_ttl` | test-backed |
+| 14 | `bump_role` extends TTL for an existing member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_member_ttl_increases` | test-backed |
 | 15 | `bump_role` does not create a role for a non-member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_on_non_member_does_not_create` | test-backed |
 | 16 | Not deployed on mainnet | — | — | not yet run |
 | 17 | No test-network run recorded yet | — | — | not yet run |
@@ -46,10 +46,10 @@ Statuses:
 | 29 | Role admin delegation stops after `set_role_admin` changes it | `access-control/src/roles.rs` | `test_role_admin_delegation_stops_after_change` | test-backed |
 | 30 | A non-member cannot grant a role | `access-control/src/roles.rs` | `test_non_member_cannot_grant` | test-backed |
 | 31 | `mock_all_auths` can hide missing auth; restricted `mock_auths` reveals it | `contracts/demo/src/test.rs` | `test_auth_contrast_mock_all_vs_restricted` | test-backed |
-| 32 | `bump_role` also extends the count and admin-role entries | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_extends_all_associated_keys` | test-backed |
+| 32 | `bump_role` also extends the count and admin-role entries | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_count_ttl_increases`, `test_bump_role_admin_entry_ttl_increases_when_admin_set`, `test_bump_role_no_admin_entry_when_none_set` | test-backed |
 | 33 | `bump_instance` extends the instance TTL | `access-control/src/lib.rs` `bump_instance()` | `test_bump_instance_extends_ttl` | test-backed |
 | 34 | Grant/revoke/renounce no-ops emit no event | `access-control/src/roles.rs` | `test_grant_role_no_op_emits_no_event`, `test_revoke_role_no_op_emits_no_event`, `test_renounce_role_no_op_emits_no_event` | test-backed |
-| 35 | grant then revoke extends count TTL (decrement_count bumps TTL) | `access-control/src/roles.rs` `decrement_count()` | `test_grant_then_revoke_count_ttl_extended` | test-backed |
+| 35 | `revoke_role` and `renounce_role` extend the `RoleCount` TTL (decrement_count bumps TTL on every write) | `access-control/src/roles.rs` `decrement_count()` | `test_revoke_role_extends_count_ttl`, `test_renounce_role_extends_count_ttl` | test-backed |
 
 ## SECURITY.md claims
 
@@ -63,7 +63,7 @@ Statuses:
 | 41 | Accepting a transfer with the wrong address fails | `access-control/src/ownership.rs` | `test_accept_ownership_wrong_address_fails` | test-backed |
 | 42 | No owner recovery if owner key is lost | no recovery fn exists | code-only | code-only |
 | 43 | Library has not been professionally audited | — | — | not yet run |
-| 44 | Instance storage expires without `bump_instance` | `access-control/src/lib.rs` | `test_bump_instance_extends_ttl` | test-backed |
+| 44 | `bump_instance` extends the instance TTL; the library never extends it automatically (`Owner`, `Paused`, `PendingOwner`, `PendingExpiry` expire without an explicit call) | `access-control/src/lib.rs` `bump_instance()` | `test_bump_instance_extends_ttl` | test-backed |
 
 ## docs/design.md claims
 
@@ -83,6 +83,9 @@ Statuses:
 | 56 | Grant no-op emits no event | `access-control/src/roles.rs` `grant_role()` | `test_grant_role_no_op_emits_no_event` | test-backed |
 | 57 | Revoke no-op emits no event | `access-control/src/roles.rs` `revoke_role()` | `test_revoke_role_no_op_emits_no_event` | test-backed |
 | 58 | Renounce no-op emits no event | `access-control/src/roles.rs` `renounce_role()` | `test_renounce_role_no_op_emits_no_event` | test-backed |
-| 59 | `bump_role` extends RoleMember, RoleCount, and RoleAdminOf | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_extends_all_associated_keys` | test-backed |
+| 59 | `bump_role` extends RoleMember, RoleCount, and RoleAdminOf | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_member_ttl_increases`, `test_bump_role_count_ttl_increases`, `test_bump_role_admin_entry_ttl_increases_when_admin_set` | test-backed |
 | 60 | Library is no_std when compiled for wasm | `access-control/src/lib.rs` attr | code-only | code-only |
 | 61 | `init` requires `__constructor` pattern (front-running safety) | `access-control/src/lib.rs`, `contracts/demo/src/lib.rs` | `test_init_requires_owner_auth` | test-backed |
+| 62 | `set_role_admin` extends the `RoleAdminOf` entry TTL | `access-control/src/roles.rs` `set_role_admin()` | `test_set_role_admin_extends_ttl` | test-backed |
+| 63 | In SDK 30 test environment, expired entries are auto-restored, not permanently lost | `access-control/src/roles.rs`; SDK migration docs | `test_expired_entry_is_auto_restored_not_lost` | test-backed |
+| 64 | Calling `bump_role` before expiry keeps TTL at `ROLE_TTL_EXTEND_TO`, not at auto-restore floor | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_before_expiry_keeps_full_ttl` | test-backed |
