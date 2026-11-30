@@ -14,21 +14,34 @@ contract's own storage keys.
 
 | Key | Storage tier | Lifetime |
 |-----|-------------|---------|
-| `AcKey::Owner` | Instance | Lives as long as the contract instance |
-| `AcKey::Paused` | Instance | Lives as long as the contract instance |
-| `AcKey::PendingOwner` | Instance | Lives as long as the contract instance |
-| `AcKey::PendingExpiry` | Instance | Lives as long as the contract instance |
+| `AcKey::Owner` | Instance | Lives as long as the contract instance; call `bump_instance` |
+| `AcKey::Paused` | Instance | Lives as long as the contract instance; call `bump_instance` |
+| `AcKey::PendingOwner` | Instance | Lives as long as the contract instance; call `bump_instance` |
+| `AcKey::PendingExpiry` | Instance | Lives as long as the contract instance; call `bump_instance` |
 | `AcKey::RoleMember(role, account)` | Persistent | Expires unless bumped; see §8 |
-| `AcKey::RoleAdminOf(role)` | Persistent | Expires unless bumped |
-| `AcKey::RoleCount(role)` | Persistent | Expires unless bumped |
+| `AcKey::RoleAdminOf(role)` | Persistent | Expires unless bumped; see §8 |
+| `AcKey::RoleCount(role)` | Persistent | Expires unless bumped; see §8 |
 
 ---
 
 ## 2. Owner
 
-One owner address is set once by `init`. The function fails with
+One owner address is set once by `init`, which must be called from the host
+contract's `__constructor`. The function requires the named owner's
+authorisation (`owner.require_auth()`). It fails with
 `AccessError::AlreadyInitialised` if called a second time. The owner is stored
 in instance storage under `AcKey::Owner`.
+
+### Why `__constructor` is required
+
+A separate public `init` function can be front-run: anyone watching the network
+can call it in a transaction that arrives before the deployer's transaction,
+taking ownership of the contract. A `__constructor` runs atomically inside the
+deployment transaction, so no other transaction can intervene.
+
+The library enforces one side of this: `init` calls `owner.require_auth()` so
+the named owner must consent. The host contract is responsible for calling
+`init` from `__constructor`, not from a public function.
 
 The owner has implicit authority over every role (can grant and revoke without
 being a member of the admin role). The owner cannot be `None`; once set,
@@ -54,8 +67,9 @@ Both require `caller.require_auth()`. The caller must be:
 - a member of that role's admin role (if one is set via `set_role_admin`).
 
 By default a role has no admin role, so only the owner can manage it.
-Granting a role that is already held is idempotent: no error, member count
-does not increment twice. Revoking a role that is not held is also idempotent.
+Granting a role that is already held is a no-op: no error, no event, member
+count does not increment twice. Revoking a role that is not held is also a
+no-op: no error, no event, count is unchanged.
 
 ### Admin roles
 
@@ -73,13 +87,15 @@ renounce_role(env, account, role)
 ```
 
 An account may remove itself from a role. `account.require_auth()` is called.
-This does not affect ownership.
+Renouncing a role not held is a no-op: no error, no event. This does not affect
+ownership.
 
 ### Member count
 
 A per-role counter (`AcKey::RoleCount`) is kept in persistent storage. It
 increments on grant (when the account did not already hold the role) and
-decrements on revoke/renounce. It never goes below zero.
+decrements on revoke/renounce (when the account actually held the role). It
+never goes below zero.
 
 ---
 
@@ -148,8 +164,20 @@ owner. It fails with `AccessError::NoPendingOwner` if there is nothing pending.
 
 ## 7. Events
 
-Every state change emits a typed event using `#[contractevent]`. Topics and
-data are listed below. All type names live in `access-control/src/events.rs`.
+Every state change emits a typed event using `#[contractevent]`. Events are
+only emitted when state actually changes:
+
+- `grant_role` emits `RoleGranted` only when the account did not already hold
+  the role.
+- `revoke_role` emits `RoleRevoked` only when the account actually held the
+  role.
+- `renounce_role` emits `RoleRenounced` only when the account actually held
+  the role.
+
+An indexer can trust that every event represents a real state change.
+
+Topics and data are listed below. All type names live in
+`access-control/src/events.rs`.
 
 ### Role events
 
@@ -182,23 +210,53 @@ without a major version bump.
 
 ## 8. Archival and TTL
 
+### Persistent storage (role entries)
+
 Role entries live in persistent storage. Persistent storage entries expire if
-they are not touched for a long enough period. The library extends the TTL of a
-role entry every time it is granted (`ROLE_TTL_EXTEND_TO` = 2,073,600 ledgers,
-roughly 1 year). The count key TTL is extended alongside the member entry.
+they are not touched for a long enough period. Constants:
+
+- `ROLE_TTL_THRESHOLD` = 100,800 ledgers (~7 days): minimum remaining TTL
+  before a bump is applied.
+- `ROLE_TTL_EXTEND_TO` = 2,073,600 ledgers (~1 year): target TTL after a bump.
+
+The library extends TTL automatically on every write to persistent storage:
+
+| Operation | Keys extended |
+|-----------|--------------|
+| `grant_role` (new member) | `RoleMember`, `RoleCount` |
+| `revoke_role` (existing member) | `RoleCount` |
+| `renounce_role` (existing member) | `RoleCount` |
+| `set_role_admin` | `RoleAdminOf` |
 
 ```text
 bump_role(env, role, account)
 ```
 
-Anyone can call `bump_role` to extend an existing role entry's TTL. If the
+Anyone can call `bump_role` to extend an existing role entry's TTL. It extends
+three keys: `RoleMember(role, account)`, `RoleCount(role)`, and
+`RoleAdminOf(role)` (the last one only if it was previously set). If the
 account does not currently hold the role, `bump_role` returns
 `AccessError::RoleNotFound` and does **not** create any entry.
 
-**Operational concern:** Role entries that are never touched will eventually
-expire. Operators of a contract should call `bump_role` for long-lived roles
-before they approach expiry. Monitoring TTL from an indexer and automating
-`bump_role` calls is good practice.
+### Instance storage
+
+The `Owner`, `Paused`, `PendingOwner` and `PendingExpiry` keys all live in the
+host contract's instance entry. Instance storage expires if the contract
+instance is not refreshed.
+
+```text
+bump_instance(env)
+```
+
+Anyone can call `bump_instance` to extend the instance TTL. It uses the same
+threshold and extend-to constants as role entries (`INSTANCE_TTL_THRESHOLD` and
+`INSTANCE_TTL_EXTEND_TO`). The host contract is responsible for keeping its own
+instance alive; `bump_instance` is the one call that extends all of the
+library's instance state.
+
+**Operational concern:** both `bump_role` (for each long-lived role) and
+`bump_instance` should be called periodically. Monitoring TTL from an indexer
+and automating these calls is good practice.
 
 ---
 
@@ -234,7 +292,16 @@ change in a future release without a major version bump.
 
 ---
 
-## 11. What the library does not do
+## 11. `no_std` behaviour
+
+This crate is `#![no_std]` **when compiled for the `wasm32` target family**
+(i.e. for a real Soroban deployment). The standard library is available when
+the crate is compiled for the host target (tests, tools). The crate attribute
+is `#![cfg_attr(target_family = "wasm", no_std)]`.
+
+---
+
+## 12. What the library does not do
 
 - **Contract upgrades.** It does not manage `update_current_contract_wasm` or
   any upgrade gate.

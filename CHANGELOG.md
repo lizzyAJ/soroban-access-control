@@ -171,3 +171,132 @@ caching. The `wasm-build` job fails if the built WASM exceeds 61,440 bytes
 - `ROADMAP.md`: reviewed against what was built. All "Today" items are
   accurate (library, demo, tests, CI, design notes, security note, claims
   audit). No changes needed.
+
+---
+
+## 2025-11-30 — Part 1b: secure initialisation, TTL gaps, honest events
+
+### Task 1 — Secure initialisation (`ac::init` + `__constructor`)
+
+**Security gap fixed.** The previous public `init` function in the demo could
+be front-run: anyone watching the network could call it before the deployer and
+take ownership. This is now fixed in two layers.
+
+1. `ac::init` now calls `owner.require_auth()` before writing the owner. The
+   named owner must sign; a third party cannot name themselves.
+2. The demo's public `init` is replaced with `pub fn __constructor`. The
+   constructor runs atomically in the deployment transaction; no other
+   transaction can be inserted between deployment and initialisation.
+
+A test-only `InitTestContract` (inside `#[cfg(test)]`) exposes `init_for_test`
+so the library's auth checks can be tested in isolation. This contract is
+absent from the release WASM (verified with `strings`).
+
+Existing tests updated: `setup_inited` now calls
+`env.register(AccessDemo, (owner,))` instead of `client.init(owner)`. The
+"before init" test is rewritten to use `InitTestContract`.
+
+New tests added:
+- `test_constructor_sets_owner`
+- `test_constructor_cannot_be_called_twice`
+- `test_init_requires_owner_auth` (three sub-cases: correct auth, no auth,
+  wrong address approved)
+- `test_functions_before_init_fail_not_panic` (rewritten)
+
+### Task 2 — TTL gaps fixed
+
+Three gaps in TTL coverage are closed.
+
+1. **`bump_role` now extends all three associated keys.** Previously it only
+   extended `RoleMember`. It now also extends `RoleCount` (if present) and
+   `RoleAdminOf` (if one was set). It still never creates entries.
+2. **`decrement_count` now extends `RoleCount` TTL** on every write. Previously
+   a revoke or renounce wrote to `RoleCount` without bumping its TTL. Now every
+   write extends it.
+3. **`bump_instance` added.** The `Owner`, `Paused`, `PendingOwner` and
+   `PendingExpiry` keys all live in instance storage, which also expires.
+   `bump_instance(env)` extends the instance TTL using `INSTANCE_TTL_THRESHOLD`
+   and `INSTANCE_TTL_EXTEND_TO` constants (equal to the persistent storage
+   values). Exposed in the demo as `bump_instance()`.
+
+New tests added:
+- `test_bump_role_extends_all_associated_keys`
+- `test_grant_then_revoke_count_ttl_extended`
+- `test_bump_instance_extends_ttl`
+
+### Task 3 — Events only on real state changes
+
+Previously `grant_role` emitted `RoleGranted` even when the account already
+held the role, and `revoke_role`/`renounce_role` emitted their events even when
+the account did not hold the role. An indexer would have seen phantom changes.
+
+Fixed: each of the three functions now emits its event only when state actually
+changed (the `if !already_has` / `if had_role` guards that already existed for
+the count and storage updates now also gate the event emit).
+
+No test was weakened. The existing event tests (`test_role_granted_event` etc.)
+still assert events on real changes. Three no-op tests were added:
+- `test_grant_role_no_op_emits_no_event`
+- `test_revoke_role_no_op_emits_no_event`
+- `test_renounce_role_no_op_emits_no_event`
+
+Note on test design: `env.events().all()` in the soroban test framework returns
+events from the most recent contract invocation (not cumulative). The no-op
+tests assert that the latest invocation emitted 0 events, and the first-grant
+test asserts the latest invocation emitted exactly 1 event.
+
+### Task 4 — Honesty fixes
+
+1. **`no_std` docs corrected.** The library is `#![no_std]` only when compiled
+   for the `wasm32` target (`#![cfg_attr(target_family = "wasm", no_std)]`).
+   All docs now say "no_std when built for WASM" rather than simply "no_std".
+   Updated: `access-control/src/lib.rs`, `docs/design.md` (new §11), README.
+2. **Ignored doctests removed.** The `init` function had a `#[doc = "ignore"]`
+   example that was never compiled. Removed and replaced with a `text` block
+   that cannot pretend to compile, plus a pointer to the README example (which
+   is compiled and tested in `contracts/demo/tests/readme_example.rs`). The
+   doc-test count went from 3 ignored to 0.
+3. **`readme_example.rs` updated** to use the constructor pattern
+   (`env.register(MyContract, (owner,))` instead of `client.init(&owner)`).
+4. **`ROADMAP.md` updated.** The "Today" section now reflects the constructor
+   pattern, the TTL improvements, and the honest-events change.
+
+### Docs and claims updated
+
+- `docs/design.md`: §2 explains `__constructor` requirement and why a public
+  init is unsafe. §3 clarifies no-op semantics for grant/revoke/renounce. §7
+  documents the event-only-on-change behaviour. §8 expanded to list all keys
+  that each operation extends, plus the new `bump_instance` function. New §11
+  on `no_std` behaviour.
+- `SECURITY.md`: new "Initialisation front-running (fixed)" section.
+- `docs/claims-audit.md`: 61 rows total (up from 48). New rows cover the
+  constructor, `ac::init` auth, `bump_instance`, no-op events, `bump_role`
+  key coverage, and the `no_std` behaviour. All live-network rows still read
+  `not yet run`.
+- `README.md`: usage example updated to `__constructor`; layout note updated
+  to "no_std when built for wasm"; status and limits updated with
+  `bump_instance`.
+
+### WASM size
+
+Release build: **29,587 bytes** (CI limit: 61,440 bytes). The increase from
+28,640 bytes in Part 1 is due to `bump_instance` and the constructor. The
+test-only `InitTestContract` is not present in the WASM (verified with
+`strings`).
+
+### Test totals
+
+**77 tests** (76 in `contracts/demo/src/test.rs` + 1 in
+`contracts/demo/tests/readme_example.rs`). All pass.
+
+New test names added in this part:
+- `test_constructor_sets_owner`
+- `test_constructor_cannot_be_called_twice`
+- `test_init_requires_owner_auth`
+- `test_functions_before_init_fail_not_panic` (rewritten)
+- `test_grant_role_no_op_emits_no_event`
+- `test_revoke_role_no_op_emits_no_event`
+- `test_renounce_role_no_op_emits_no_event`
+- `test_bump_role_extends_all_associated_keys`
+- `test_grant_then_revoke_count_ttl_extended`
+- `test_bump_instance_extends_ttl`

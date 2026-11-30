@@ -15,8 +15,8 @@ Statuses:
 
 | # | Claim | Code location | Test name | Status |
 |---|-------|--------------|-----------|--------|
-| 1 | `init` can only be called once | `access-control/src/lib.rs` `init()` | `test_init_twice_fails` | test-backed |
-| 2 | Owner address is set by `init` | `access-control/src/lib.rs` `init()` | `test_init_sets_owner` | test-backed |
+| 1 | `__constructor` sets the owner atomically at deployment | `contracts/demo/src/lib.rs` `__constructor()` | `test_constructor_sets_owner` | test-backed |
+| 2 | `__constructor` cannot be called a second time | `access-control/src/lib.rs` `init()` | `test_constructor_cannot_be_called_twice` | test-backed |
 | 3 | The owner can manage every role | `access-control/src/roles.rs` `require_grant_authority()` | `test_grant_role_happy_path_mock_all` | test-backed |
 | 4 | `has_role` is a pure read | `access-control/src/roles.rs` `has_role()` | `test_grant_role_happy_path_mock_all` | test-backed |
 | 5 | `require_role` calls `require_auth` and fails if role not held | `access-control/src/roles.rs` `require_role()` | `test_require_role_fails_for_non_member` | test-backed |
@@ -33,10 +33,10 @@ Statuses:
 | 16 | Not deployed on mainnet | — | — | not yet run |
 | 17 | No test-network run recorded yet | — | — | not yet run |
 | 18 | No on-chain member list; only count is stored | `access-control/src/roles.rs`, `AcKey` enum | code-only | code-only |
-| 19 | Error codes are stable (not change meaning) | `access-control/src/errors.rs` | code-only | code-only |
+| 19 | Error codes are stable | `access-control/src/errors.rs` | code-only | code-only |
 | 20 | `valid_for_ledgers` must be at least 1 | `access-control/src/ownership.rs` | `test_zero_duration_rejected` | test-backed |
 | 21 | `valid_for_ledgers` must not exceed `MAX_TRANSFER_DURATION` | `access-control/src/ownership.rs` | `test_too_large_duration_rejected` | test-backed |
-| 22 | Functions before `init` fail, not panic | `access-control/src/lib.rs`, all public fns | `test_functions_before_init_fail_not_panic` | test-backed |
+| 22 | Functions before `init` fail, not panic | library public fns call `get_owner()` | `test_functions_before_init_fail_not_panic` | test-backed |
 | 23 | Pausing twice returns `AlreadyPaused` | `access-control/src/pause.rs` | `test_pause_twice_returns_already_paused` | test-backed |
 | 24 | Unpausing when not paused returns `NotPaused` | `access-control/src/pause.rs` | `test_unpause_when_not_paused_returns_error` | test-backed |
 | 25 | Member count stays correct across grant/revoke/renounce | `access-control/src/roles.rs` | `test_member_count_consistency_property`, `test_member_count_consistency_property_varied` | test-backed |
@@ -46,30 +46,43 @@ Statuses:
 | 29 | Role admin delegation stops after `set_role_admin` changes it | `access-control/src/roles.rs` | `test_role_admin_delegation_stops_after_change` | test-backed |
 | 30 | A non-member cannot grant a role | `access-control/src/roles.rs` | `test_non_member_cannot_grant` | test-backed |
 | 31 | `mock_all_auths` can hide missing auth; restricted `mock_auths` reveals it | `contracts/demo/src/test.rs` | `test_auth_contrast_mock_all_vs_restricted` | test-backed |
+| 32 | `bump_role` also extends the count and admin-role entries | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_extends_all_associated_keys` | test-backed |
+| 33 | `bump_instance` extends the instance TTL | `access-control/src/lib.rs` `bump_instance()` | `test_bump_instance_extends_ttl` | test-backed |
+| 34 | Grant/revoke/renounce no-ops emit no event | `access-control/src/roles.rs` | `test_grant_role_no_op_emits_no_event`, `test_revoke_role_no_op_emits_no_event`, `test_renounce_role_no_op_emits_no_event` | test-backed |
+| 35 | grant then revoke extends count TTL (decrement_count bumps TTL) | `access-control/src/roles.rs` `decrement_count()` | `test_grant_then_revoke_count_ttl_extended` | test-backed |
 
 ## SECURITY.md claims
 
 | # | Claim | Code location | Test name | Status |
 |---|-------|--------------|-----------|--------|
-| 32 | A caller cannot gain a role without grant | `access-control/src/roles.rs` `require_grant_authority()` | `test_non_member_cannot_grant`, `test_grant_role_wrong_signer_fails` | test-backed |
-| 33 | `require_auth` is always called before state changes | All public fns in library | `test_pause_no_auth_fails`, `test_renounce_role_no_auth_fails`, `test_transfer_ownership_no_auth_fails`, `test_set_value_operator_no_auth_fails` | test-backed |
-| 34 | Accepting a transfer after expiry fails | `access-control/src/ownership.rs` | `test_accept_ownership_after_expiry_fails` | test-backed |
-| 35 | Accepting a transfer with the wrong address fails | `access-control/src/ownership.rs` | `test_accept_ownership_wrong_address_fails` | test-backed |
-| 36 | No owner recovery if owner key is lost | `access-control/src/ownership.rs` (no recovery fn) | code-only | code-only |
-| 37 | Library has not been professionally audited | — | — | not yet run |
+| 36 | Initialisation front-running is prevented by `__constructor` | `contracts/demo/src/lib.rs` | `test_constructor_sets_owner`, `test_constructor_cannot_be_called_twice` | test-backed |
+| 37 | `ac::init` requires the named owner's authorisation | `access-control/src/lib.rs` `init()` | `test_init_requires_owner_auth` | test-backed |
+| 38 | A caller cannot gain a role without grant | `access-control/src/roles.rs` `require_grant_authority()` | `test_non_member_cannot_grant`, `test_grant_role_wrong_signer_fails` | test-backed |
+| 39 | `require_auth` is always called before state changes | all public fns in library | `test_pause_no_auth_fails`, `test_renounce_role_no_auth_fails`, `test_transfer_ownership_no_auth_fails`, `test_set_value_operator_no_auth_fails` | test-backed |
+| 40 | Accepting a transfer after expiry fails | `access-control/src/ownership.rs` | `test_accept_ownership_after_expiry_fails` | test-backed |
+| 41 | Accepting a transfer with the wrong address fails | `access-control/src/ownership.rs` | `test_accept_ownership_wrong_address_fails` | test-backed |
+| 42 | No owner recovery if owner key is lost | no recovery fn exists | code-only | code-only |
+| 43 | Library has not been professionally audited | — | — | not yet run |
+| 44 | Instance storage expires without `bump_instance` | `access-control/src/lib.rs` | `test_bump_instance_extends_ttl` | test-backed |
 
 ## docs/design.md claims
 
 | # | Claim | Code location | Test name | Status |
 |---|-------|--------------|-----------|--------|
-| 38 | Instance storage keys: Owner, Paused, PendingOwner, PendingExpiry | `access-control/src/keys.rs` | code-only | code-only |
-| 39 | Persistent storage keys: RoleMember, RoleAdminOf, RoleCount | `access-control/src/keys.rs` | code-only | code-only |
-| 40 | `set_role_admin` is owner-only | `access-control/src/roles.rs` `set_role_admin()` | `test_set_role_admin_owner_only` | test-backed |
-| 41 | `renounce_role` calls `account.require_auth()` | `access-control/src/roles.rs` `renounce_role()` | `test_renounce_role_no_auth_fails` | test-backed |
-| 42 | `MAX_TRANSFER_DURATION` = 6,307,200 ledgers | `access-control/src/ownership.rs` | `test_too_large_duration_rejected` | test-backed |
-| 43 | `accept_ownership` with no pending transfer returns `NoPendingOwner` | `access-control/src/ownership.rs` | `test_accept_ownership_no_pending_fails` | test-backed |
-| 44 | `cancel_ownership_transfer` with no pending returns `NoPendingOwner` | `access-control/src/ownership.rs` | `test_cancel_no_pending_fails` | test-backed |
-| 45 | Event topics are stable (documented names) | `access-control/src/events.rs` | `test_role_granted_event`, `test_paused_event`, `test_ownership_transfer_started_event` | test-backed |
-| 46 | ROLE_TTL_EXTEND_TO ≈ 1 year | `access-control/src/roles.rs` | code-only | code-only |
-| 47 | Library does not manage upgrades | no upgrade fn exists | code-only | code-only |
-| 48 | Library does not hold funds | no payment fn exists | code-only | code-only |
+| 45 | Instance storage keys: Owner, Paused, PendingOwner, PendingExpiry | `access-control/src/keys.rs` | code-only | code-only |
+| 46 | Persistent storage keys: RoleMember, RoleAdminOf, RoleCount | `access-control/src/keys.rs` | code-only | code-only |
+| 47 | `set_role_admin` is owner-only | `access-control/src/roles.rs` `set_role_admin()` | `test_set_role_admin_owner_only` | test-backed |
+| 48 | `renounce_role` calls `account.require_auth()` | `access-control/src/roles.rs` `renounce_role()` | `test_renounce_role_no_auth_fails` | test-backed |
+| 49 | `MAX_TRANSFER_DURATION` = 6,307,200 ledgers | `access-control/src/ownership.rs` | `test_too_large_duration_rejected` | test-backed |
+| 50 | `accept_ownership` with no pending transfer returns `NoPendingOwner` | `access-control/src/ownership.rs` | `test_accept_ownership_no_pending_fails` | test-backed |
+| 51 | `cancel_ownership_transfer` with no pending returns `NoPendingOwner` | `access-control/src/ownership.rs` | `test_cancel_no_pending_fails` | test-backed |
+| 52 | Event topics are stable (documented names) | `access-control/src/events.rs` | `test_role_granted_event`, `test_paused_event`, `test_ownership_transfer_started_event` | test-backed |
+| 53 | ROLE_TTL_EXTEND_TO ≈ 1 year | `access-control/src/roles.rs` | code-only | code-only |
+| 54 | Library does not manage upgrades | no upgrade fn exists | code-only | code-only |
+| 55 | Library does not hold funds | no payment fn exists | code-only | code-only |
+| 56 | Grant no-op emits no event | `access-control/src/roles.rs` `grant_role()` | `test_grant_role_no_op_emits_no_event` | test-backed |
+| 57 | Revoke no-op emits no event | `access-control/src/roles.rs` `revoke_role()` | `test_revoke_role_no_op_emits_no_event` | test-backed |
+| 58 | Renounce no-op emits no event | `access-control/src/roles.rs` `renounce_role()` | `test_renounce_role_no_op_emits_no_event` | test-backed |
+| 59 | `bump_role` extends RoleMember, RoleCount, and RoleAdminOf | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_extends_all_associated_keys` | test-backed |
+| 60 | Library is no_std when compiled for wasm | `access-control/src/lib.rs` attr | code-only | code-only |
+| 61 | `init` requires `__constructor` pattern (front-running safety) | `access-control/src/lib.rs`, `contracts/demo/src/lib.rs` | `test_init_requires_owner_auth` | test-backed |

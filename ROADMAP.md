@@ -5,7 +5,9 @@ This page says what exists today, what is planned next, and what this project de
 ## Today
 
 - A library for Soroban contracts with roles, an emergency pause and two-step ownership transfer.
-- A demo contract that shows how to use the library.
+- A demo contract that uses `__constructor` for atomic, front-run-safe initialisation.
+- `bump_role` extends all associated keys (member, count, admin-role). `bump_instance` keeps the owner and pause state alive.
+- Events are only emitted when state actually changes (grant/revoke/renounce no-ops emit nothing).
 - Unit tests, including tests that check authorisation is really enforced, and continuous integration that runs formatting, linting, tests and the WASM build.
 - Design notes, a security note and a claims audit that links each claim in the docs to the test that backs it.
 

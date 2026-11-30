@@ -11,13 +11,16 @@ use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env};
 
 // The contract below is copied from the README "Using it in your contract"
 // section. Keep it in sync with the README.
+//
+// Note: __constructor is used instead of a public init function to prevent
+// front-running: the constructor runs atomically in the deployment transaction.
 
 #[contract]
 pub struct MyContract;
 
 #[contractimpl]
 impl MyContract {
-    pub fn init(env: Env, owner: Address) -> Result<(), ac::AccessError> {
+    pub fn __constructor(env: Env, owner: Address) -> Result<(), ac::AccessError> {
         ac::init(&env, &owner)
     }
 
@@ -41,23 +44,15 @@ fn test_readme_example_compiles_and_works() {
     use soroban_sdk::{testutils::MockAuth, testutils::MockAuthInvoke, IntoVal};
 
     let env = soroban_sdk::Env::default();
-    let contract_id = env.register(MyContract, ());
-    let client = MyContractClient::new(&env, &contract_id);
-
     let owner = Address::generate(&env);
     let operator = Address::generate(&env);
 
-    // init
-    client.mock_all_auths().init(&owner);
+    // Deploy with constructor — atomically sets the owner.
+    env.mock_all_auths_allowing_non_root_auth();
+    let contract_id = env.register(MyContract, (owner.clone(),));
+    let client = MyContractClient::new(&env, &contract_id);
 
-    // grant operator role (via owner)
-    use soroban_access_control as ac2;
-    // We call through the demo client using mock_all_auths for simplicity in
-    // this compile-check test; the auth discipline tests are in test.rs.
-    // Here we just verify that the example contract's functions work.
-
-    // pause (by owner — in the README example the owner can call pause because
-    // pause delegates to ac::pause which allows owner)
+    // pause (by owner)
     client
         .mock_auths(&[MockAuth {
             address: &owner,
@@ -71,6 +66,7 @@ fn test_readme_example_compiles_and_works() {
         .pause(&owner);
 
     // set_fee while paused must fail
+    use soroban_access_control as ac2;
     let result = client.mock_all_auths().try_set_fee(&operator, &100u32);
     assert_eq!(
         result,

@@ -16,7 +16,7 @@ This library gives you tested building blocks for those rules, so you do not hav
 
 | Feature | What it does |
 |---|---|
-| **Owner** | One owner address, set once at `init`. The owner can manage every role. |
+| **Owner** | One owner address, set once via `__constructor`. The owner can manage every role. |
 | **Roles** | Roles are plain `Symbol` names such as `operator` or `pauser`. The owner can grant and revoke any role. A role can be given an admin role, so a trusted group can manage it without the owner. Members can also leave a role themselves. |
 | **Role checks** | `has_role` reads. `require_role` asks the account to authorise the call and fails with a clear error if it lacks the role. |
 | **Pause** | The owner or a `pauser` can pause. Only the owner can unpause, so someone who can stop the contract cannot restart it. |
@@ -27,7 +27,7 @@ This library gives you tested building blocks for those rules, so you do not hav
 ## How it is laid out
 
 ```
-access-control/     the library (no_std, no contract of its own)
+access-control/     the library (no_std when built for wasm, no contract of its own)
 contracts/demo/     a demo contract that uses the library
 docs/               design notes and the claims audit
 scripts/            the claims checker used by CI
@@ -35,10 +35,10 @@ scripts/            the claims checker used by CI
 
 ## Using it in your contract
 
-Add the library to your contract's `Cargo.toml`, then call it from your contract functions. The example below shows the pattern (the exact function names are listed in [docs/design.md](docs/design.md)):
+Add the library to your contract's `Cargo.toml`, then call it from your contract functions. Use `__constructor` for initialisation — it runs atomically in the deployment transaction and cannot be front-run. The example below shows the pattern (the exact function names are listed in [docs/design.md](docs/design.md)):
 
 ```rust
-#![no_std]
+#![cfg_attr(target_family = "wasm", no_std)]
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, Env};
 use soroban_access_control as ac;
 
@@ -47,7 +47,8 @@ pub struct MyContract;
 
 #[contractimpl]
 impl MyContract {
-    pub fn init(env: Env, owner: Address) -> Result<(), ac::AccessError> {
+    // __constructor runs atomically at deployment: no front-running is possible.
+    pub fn __constructor(env: Env, owner: Address) -> Result<(), ac::AccessError> {
         ac::init(&env, &owner)
     }
 
@@ -97,7 +98,8 @@ Soroban tests have a shortcut, `mock_all_auths`, that approves every signature. 
 
 - **Not audited.** Treat it as a starting point and review it before using it with real funds.
 - **Not deployed on mainnet.** No test-network run has been recorded yet; that is planned as the next step and this README will be updated with the result.
-- **Roles can expire from storage if nobody touches them.** Role entries live in persistent storage. Anyone can call `bump_role` to extend an existing role's lifetime; operators of a contract should do this for long-lived roles.
+- **Roles can expire from storage if nobody touches them.** Role entries live in persistent storage. Anyone can call `bump_role` to extend an existing role's lifetime; `bump_role` now also extends the per-role count and admin-role entries. Operators of a contract should do this for long-lived roles.
+- **Instance storage also expires.** The owner address, pause flag, and pending-transfer state all live in instance storage. Call `bump_instance` periodically to keep them alive.
 - **No on-chain member list.** The library keeps a count per role, not a list of members. To list members, read the events or use an indexer.
 - **No upgrade management.** It does not handle contract upgrades or hold funds.
 - **No owner recovery.** If the owner key is lost, ownership cannot be recovered.

@@ -34,15 +34,6 @@ fn is_owner(env: &Env, account: &Address) -> bool {
 /// Returns `true` if `account` holds `role`.
 ///
 /// This is a pure read with no side effects.
-///
-/// # Example
-///
-/// ```ignore
-/// let operator = Symbol::new(&env, "operator");
-/// if has_role(&env, &operator, &caller) {
-///     // caller is an operator
-/// }
-/// ```
 pub fn has_role(env: &Env, role: &Symbol, account: &Address) -> bool {
     env.storage()
         .persistent()
@@ -72,8 +63,8 @@ pub fn require_role(env: &Env, account: &Address, role: &Symbol) -> Result<(), A
 /// `caller` must have authorised this call. `caller` must be either the owner
 /// or a member of `role`'s admin role (if one is set).
 ///
-/// Granting a role that is already held has no effect on membership but still
-/// uses the idempotency check; the count is not incremented twice.
+/// Granting a role that is already held is a no-op (no state change, no
+/// event). The count is not incremented twice.
 pub fn grant_role(
     env: &Env,
     caller: &Address,
@@ -97,17 +88,18 @@ pub fn grant_role(
             .persistent()
             .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
         increment_count(env, role);
+        // Emit event only when state actually changed.
+        events::role_granted(env, role, account, caller);
     }
 
-    events::role_granted(env, role, account, caller);
     Ok(())
 }
 
 /// Revokes `role` from `account`.
 ///
 /// `caller` must have authorised this call and must be either the owner or a
-/// member of `role`'s admin role. Revoking a role that is not held does not
-/// change the count.
+/// member of `role`'s admin role. Revoking a role that is not held is a no-op
+/// (no state change, no event). The count is not changed.
 pub fn revoke_role(
     env: &Env,
     caller: &Address,
@@ -128,15 +120,17 @@ pub fn revoke_role(
     if had_role {
         env.storage().persistent().remove(&key);
         decrement_count(env, role);
+        // Emit event only when state actually changed.
+        events::role_revoked(env, role, account, caller);
     }
 
-    events::role_revoked(env, role, account, caller);
     Ok(())
 }
 
 /// Allows `account` to remove itself from `role`.
 ///
-/// `account` must authorise the call. The owner may also renounce a role they
+/// `account` must authorise the call. Renouncing a role that is not held is a
+/// no-op (no state change, no event). The owner may also renounce a role they
 /// personally hold (renounce only removes the role membership; it does not
 /// affect ownership).
 pub fn renounce_role(env: &Env, account: &Address, role: &Symbol) -> Result<(), AccessError> {
@@ -153,9 +147,10 @@ pub fn renounce_role(env: &Env, account: &Address, role: &Symbol) -> Result<(), 
     if had_role {
         env.storage().persistent().remove(&key);
         decrement_count(env, role);
+        // Emit event only when state actually changed.
+        events::role_renounced(env, role, account);
     }
 
-    events::role_renounced(env, role, account);
     Ok(())
 }
 
@@ -175,19 +170,28 @@ pub fn set_role_admin(
         return Err(AccessError::Unauthorised);
     }
 
+    let key = AcKey::RoleAdminOf(role.clone());
+    env.storage().persistent().set(&key, admin_role);
     env.storage()
         .persistent()
-        .set(&AcKey::RoleAdminOf(role.clone()), admin_role);
+        .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
 
     events::role_admin_set(env, role, admin_role);
     Ok(())
 }
 
-/// Extends the TTL of an existing role entry.
+/// Extends the TTL of an existing role entry and its associated count and
+/// admin-role entries.
 ///
-/// Anyone can call this to prevent a persistent role entry from expiring.
+/// Anyone can call this to prevent persistent role entries from expiring.
 /// If `account` does not currently hold `role`, this returns
 /// `Err(AccessError::RoleNotFound)` and does not create any entry.
+///
+/// Keys extended:
+/// - `RoleMember(role, account)` — the membership entry.
+/// - `RoleCount(role)` — the per-role member count (if it exists).
+/// - `RoleAdminOf(role)` — the admin-role mapping (only if one was previously
+///   set; not created if absent).
 pub fn bump_role(env: &Env, role: &Symbol, account: &Address) -> Result<(), AccessError> {
     get_owner(env)?;
     let key = AcKey::RoleMember(role.clone(), account.clone());
@@ -201,9 +205,37 @@ pub fn bump_role(env: &Env, role: &Symbol, account: &Address) -> Result<(), Acce
         return Err(AccessError::RoleNotFound);
     }
 
+    // Extend the member entry.
     env.storage()
         .persistent()
         .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
+
+    // Extend the count entry if it exists.
+    let count_key = AcKey::RoleCount(role.clone());
+    if env
+        .storage()
+        .persistent()
+        .get::<_, u32>(&count_key)
+        .is_some()
+    {
+        env.storage()
+            .persistent()
+            .extend_ttl(&count_key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
+    }
+
+    // Extend the admin-role entry if one was ever set.
+    let admin_key = AcKey::RoleAdminOf(role.clone());
+    if env
+        .storage()
+        .persistent()
+        .get::<_, Symbol>(&admin_key)
+        .is_some()
+    {
+        env.storage()
+            .persistent()
+            .extend_ttl(&admin_key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
+    }
+
     Ok(())
 }
 
@@ -244,7 +276,7 @@ fn increment_count(env: &Env, role: &Symbol) {
     let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
     let new_count = count.saturating_add(1);
     env.storage().persistent().set(&key, &new_count);
-    // Also bump the count key TTL alongside the member entry.
+    // Extend TTL on every write.
     env.storage()
         .persistent()
         .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
@@ -255,6 +287,10 @@ fn decrement_count(env: &Env, role: &Symbol) {
     let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
     let new_count = count.saturating_sub(1);
     env.storage().persistent().set(&key, &new_count);
+    // Extend TTL on every write, even on decrement.
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, ROLE_TTL_THRESHOLD, ROLE_TTL_EXTEND_TO);
 }
 
 /// Returns the name of the built-in `pauser` role.
