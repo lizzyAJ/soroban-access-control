@@ -24,7 +24,7 @@ fi
 # Table rows look like: | number | claim | code | test | status |
 # We pick out the last pipe-separated cell on each row.
 
-valid_statuses="test-backed|code-only|not yet run"
+valid_statuses="test-backed|code-only|not yet run|live (testnet)"
 
 while IFS= read -r line; do
   # Skip non-table lines
@@ -37,7 +37,7 @@ while IFS= read -r line; do
   fi
   # Extract the last non-empty cell
   status=$(echo "$line" | awk -F'|' '{for(i=NF;i>0;i--){gsub(/^[[:space:]]+|[[:space:]]+$/,"",$i); if($i!=""){print $i; break}}}')
-  if ! echo "$status" | grep -qE "^(test-backed|code-only|not yet run)$"; then
+  if ! echo "$status" | grep -qE "^(test-backed|code-only|not yet run|live \(testnet\))$"; then
     echo "ERROR: row has invalid or missing status: $line" >&2
     ERRORS=$((ERRORS + 1))
   fi
@@ -91,9 +91,11 @@ while IFS= read -r line; do
 done < "$AUDIT"
 
 # ---------------------------------------------------------------------------
-# 3. All live-network rows must read "not yet run"
+# 3. Rows about mainnet or professional audit must still read "not yet run"
 # ---------------------------------------------------------------------------
-# These are rows whose claim mentions deployment, mainnet, or testnet.
+# Rows about a testnet run may now read "live (testnet)" after a run is recorded.
+# Only the two claims that remain unverified (mainnet deployment, professional
+# audit) must keep "not yet run".
 
 while IFS= read -r line; do
   if [[ "$line" != \|* ]]; then
@@ -102,9 +104,9 @@ while IFS= read -r line; do
   if echo "$line" | grep -qE '^\|\s*#\s*\||\|\s*-+\s*\|'; then
     continue
   fi
-  if echo "$line" | grep -qiE "mainnet|testnet|test.network|deployed|live.network"; then
+  if echo "$line" | grep -qiE "mainnet|not been professionally audited"; then
     if ! echo "$line" | grep -q "not yet run"; then
-      echo "ERROR: live-network row must have status 'not yet run': $line" >&2
+      echo "ERROR: mainnet/audit row must have status 'not yet run': $line" >&2
       ERRORS=$((ERRORS + 1))
     fi
   fi

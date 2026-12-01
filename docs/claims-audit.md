@@ -7,7 +7,8 @@ or test lives, and a status.
 Statuses:
 - **test-backed** — a named test verifies the claim.
 - **code-only** — the claim is backed by code but no dedicated test name.
-- **not yet run** — the claim is about live-network behaviour; no test-network run has been recorded yet.
+- **live (testnet)** — the claim was verified in a recorded run on the Stellar test network; see `docs/testnet-run.md`.
+- **not yet run** — the claim is about live-network behaviour that has not been verified yet (mainnet deployment, professional audit).
 
 ---
 
@@ -31,7 +32,7 @@ Statuses:
 | 14 | `bump_role` extends TTL for an existing member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_member_ttl_increases` | test-backed |
 | 15 | `bump_role` does not create a role for a non-member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_on_non_member_does_not_create` | test-backed |
 | 16 | Not deployed on mainnet | — | — | not yet run |
-| 17 | No test-network run recorded yet | — | — | not yet run |
+| 17 | A test-network run is recorded: all 11 harness checks passed on a freshly deployed demo contract; evidence in `docs/testnet-run.md` | `docs/testnet-run.md` | — | live (testnet) |
 | 18 | No on-chain member list; only count is stored | `access-control/src/roles.rs`, `AcKey` enum | code-only | code-only |
 | 19 | Error codes are stable | `access-control/src/errors.rs` | code-only | code-only |
 | 20 | `valid_for_ledgers` must be at least 1 | `access-control/src/ownership.rs` | `test_zero_duration_rejected` | test-backed |
@@ -94,14 +95,14 @@ Statuses:
 
 | # | Claim | Code location | Test name | Status |
 |---|-------|--------------|-----------|--------|
-| 65 | C1: `owner()` returns the owner set at deploy time; second `__constructor` call rejected | `testnet/run.mjs` check C1 | — | not yet run |
-| 66 | C2: Owner grants `operator` to A on-chain; `has_role` true; `role_member_count` = 1 | `testnet/run.mjs` check C2 | — | not yet run |
-| 67 | C3: Operator A calls `set_value(42)` on-chain; `get_value()` returns 42 | `testnet/run.mjs` check C3 | — | not yet run |
-| 68 | C4: Outsider's `set_value` rejected in simulation with MissingRole (code 4) | `testnet/run.mjs` check C4 | — | not yet run |
-| 69 | C5: Outsider's `grant_role` rejected in simulation with Unauthorised (code 3) | `testnet/run.mjs` check C5 | — | not yet run |
-| 70 | C6: Full pause cycle; double pause rejected with AlreadyPaused | `testnet/run.mjs` check C6 | — | not yet run |
-| 71 | C7: Role admin delegation; after admin role moved, C's grant rejected with Unauthorised | `testnet/run.mjs` check C7 | — | not yet run |
-| 72 | C8: Revoke D; A renounces; noop revoke leaves count unchanged | `testnet/run.mjs` check C8 | — | not yet run |
-| 73 | C9: Expected events present in getEvents; noop revoke emits no event | `testnet/run.mjs` check C9 | — | not yet run |
-| 74 | C10: Full ownership transfer; expired transfer rejected with TransferExpired; zero duration with InvalidDuration | `testnet/run.mjs` check C10 | — | not yet run |
-| 75 | C11: Instance TTL read before/after bump_instance; bump_role non-member rejected with RoleNotFound | `testnet/run.mjs` check C11 | — | not yet run |
+| 65 | C1: `owner()` returns the owner set at deploy time; second `__constructor` call rejected | `testnet/run.mjs` check C1 | — | live (testnet) |
+| 66 | C2: Owner grants `operator` to A on-chain; `has_role` true; `role_member_count` = 1 | `testnet/run.mjs` check C2 | — | live (testnet) |
+| 67 | C3: Operator A calls `set_value(42)` on-chain; `get_value()` returns 42 | `testnet/run.mjs` check C3 | — | live (testnet) |
+| 68 | C4: Outsider's `set_value` rejected in simulation with MissingRole (code 4) | `testnet/run.mjs` check C4 | — | live (testnet) |
+| 69 | C5: Outsider's `grant_role` rejected in simulation with Unauthorised (code 3) | `testnet/run.mjs` check C5 | — | live (testnet) |
+| 70 | C6: Full pause cycle; double pause rejected with AlreadyPaused | `testnet/run.mjs` check C6 | — | live (testnet) |
+| 71 | C7: Role admin delegation; after admin role moved, C's grant rejected with Unauthorised | `testnet/run.mjs` check C7 | — | live (testnet) |
+| 72 | C8: Revoke D; A renounces; noop revoke leaves count unchanged | `testnet/run.mjs` check C8 | — | live (testnet) |
+| 73 | C9: Expected events present in getEvents; noop revoke emits no event | `testnet/run.mjs` check C9 | — | live (testnet) |
+| 74 | C10: Full ownership transfer; expired transfer rejected with TransferExpired; zero duration with InvalidDuration | `testnet/run.mjs` check C10 | — | live (testnet) |
+| 75 | C11: Instance TTL read before/after bump_instance; bump_role non-member rejected with RoleNotFound | `testnet/run.mjs` check C11 | — | live (testnet) |

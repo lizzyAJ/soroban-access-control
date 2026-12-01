@@ -828,3 +828,58 @@ No live pass counts, results, or contract IDs were written into any doc.
 - Rust tests: 83 (unchanged; no contract-source changes).
 - Node offline tests: 89 (79 before + 10 new).
 - `git diff main -- access-control/src contracts/demo/src` is empty.
+
+---
+
+## 2026-12-01 — Part 3b: remove stale "no testnet run" claim
+
+### Why
+
+`docs/claims-audit.md` row 17 said "No test-network run recorded yet" with
+status `not yet run`. That was false: `docs/testnet-run.md` (added in Part 3b)
+records a completed run in which all 11 harness checks passed. The README and
+`docs/testnet.md` repeated the same false claim. `ROADMAP.md` still listed
+the testnet run and doc update as future work. The repo contradicted itself.
+
+### What changed
+
+- **`docs/testnet-run.md` added.** Records the complete run: network, SDK
+  version, WASM hash, contract ID, per-check results, C9 event counts, C11 TTL
+  note, all transaction hashes and explorer links.
+
+- **`docs/claims-audit.md` row 17 reworded.** Now reads: "A test-network run
+  is recorded: all 11 harness checks passed on a freshly deployed demo contract;
+  evidence in `docs/testnet-run.md`." Status changed from `not yet run` to
+  `live (testnet)`. The status key in the preamble was updated to describe
+  `live (testnet)`. Rows 65–75 (C1–C11 checks) also updated from `not yet run`
+  to `live (testnet)`, as all 11 passed. Rows 16 and 43 (mainnet and audit)
+  remain `not yet run`; those claims are still true.
+
+- **`scripts/check_claims.sh` updated.** `live (testnet)` added as a valid
+  status. Rule 3 (which previously required every row mentioning testnet/live
+  to have `not yet run`) narrowed to require `not yet run` only for mainnet and
+  professional-audit rows, which are the claims still unverified.
+
+- **`README.md` fixed in two places.** The callout and the "Status and limits"
+  bullet both said "No test-network run has been recorded yet." Both now say
+  the run is recorded with a link to `docs/testnet-run.md`.
+
+- **`docs/testnet.md` status line fixed.** "not yet run to completion" →
+  "a complete run is recorded in `docs/testnet-run.md`; all 11 checks passed."
+
+- **`ROADMAP.md` Next section updated.** Items 1 (testnet run) and 2 (docs
+  updated with evidence) were future work that is now done; both moved to the
+  "Today" bullet list. The only remaining Next item is fixes found by the run
+  or a review.
+
+### What was not changed
+
+- `access-control/src/` and `contracts/demo/src/` — untouched.
+- Rows 16 (not on mainnet) and 43 (not audited) — still `not yet run`; correct.
+- All test counts unchanged.
+
+### Counts
+
+- Rust tests: 83 (unchanged).
+- Node offline tests: 89 (unchanged).
+- `git diff main -- access-control/src contracts/demo/src` is empty.

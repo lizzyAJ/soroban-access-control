@@ -1,6 +1,6 @@
 # Test-network harness
 
-**Status: not yet run to completion on the network.**
+**Status: a complete run is recorded in [`docs/testnet-run.md`](testnet-run.md); all 11 checks passed.**
 
 2026-12-05 — the first real attempt stopped at the deploy (Part 2b fixed that).
 
