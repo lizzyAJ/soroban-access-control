@@ -52,9 +52,11 @@ import {
   contractUrl,
   rpcCall,
   getLedgerEntries,
-  getEvents,
   deriveContractId,
   rawResultKeys,
+  decodeEventTopicName,
+  countEventsByTopic,
+  fetchAllContractEvents,
   SCREEN_MAX,
   SUMMARY_MAX,
 } from './lib.mjs';
@@ -121,6 +123,56 @@ function recordCheck(id, label, pass, message, detail = '') {
 function skipCheck(id, label, reason) {
   checks.push({ id, label, pass: null, message: `SKIPPED: ${reason}` });
   log(`○ ${id}: ${label} — SKIPPED (${reason})`);
+}
+
+// ---------------------------------------------------------------------------
+// Event tally — expected events, counted from successful on-chain calls
+// ---------------------------------------------------------------------------
+
+/** Documented event topics (docs/design.md §7 / events.rs / demo lib.rs). */
+const EVENT_TOPICS = {
+  ac_role_g: 'role granted',
+  ac_role_r: 'role revoked',
+  ac_renoun: 'role renounced',
+  ac_adm_s: 'role admin set',
+  ac_paused: 'paused',
+  ac_unpaus: 'unpaused',
+  ac_own_s: 'ownership transfer started',
+  ac_own_a: 'ownership accepted',
+  ac_own_c: 'ownership cancelled',
+  value_set: 'value set',
+};
+
+/**
+ * Map from demo contract method to the event topic it emits when it actually
+ * changes state. Methods that never emit an event (bump_instance, bump_role)
+ * are absent.
+ */
+const METHOD_EVENT_TOPIC = {
+  grant_role: 'ac_role_g',
+  revoke_role: 'ac_role_r',
+  renounce_role: 'ac_renoun',
+  set_role_admin: 'ac_adm_s',
+  pause: 'ac_paused',
+  unpause: 'ac_unpaus',
+  transfer_ownership: 'ac_own_s',
+  accept_ownership: 'ac_own_a',
+  cancel_ownership_transfer: 'ac_own_c',
+  set_value: 'value_set',
+};
+
+/** topic → expected number of events. */
+const eventTally = new Map(
+  Object.keys(EVENT_TOPICS).map((t) => [t, 0]),
+);
+
+/**
+ * Record one expected event. Called by onChainCall for a transaction that
+ * really succeeded on-chain and really changed state.
+ */
+function tallyEvent(topic, by = 1) {
+  if (!eventTally.has(topic)) eventTally.set(topic, 0);
+  eventTally.set(topic, eventTally.get(topic) + by);
 }
 
 // ---------------------------------------------------------------------------
@@ -302,8 +354,9 @@ function invokeOp(contractId, method, args) {
 
 /**
  * Run a state-changing call with auth, print hash and explorer link, return hash.
+ * Pass `eventTopic` to record one expected event in the run tally.
  */
-async function onChainCall(server, contractId, method, args, sourceKp, callerKp) {
+async function onChainCall(server, contractId, method, args, sourceKp, callerKp, eventTopic) {
   const sourceAcc = await server.getAccount(sourceKp.publicKey());
   const { createRequire } = await import('node:module');
   const { callWithAuth } = await import('./lib.mjs');
@@ -317,6 +370,7 @@ async function onChainCall(server, contractId, method, args, sourceKp, callerKp)
     operation: invokeOp(contractId, method, args),
   });
   log(`  tx: ${txUrl(hash)}`);
+  if (eventTopic != null) tallyEvent(eventTopic);
   return { hash, result };
 }
 
@@ -636,7 +690,7 @@ async function main() {
       await onChainCall(
         server, contractId, 'grant_role',
         [addrVal(ownerKp.publicKey()), symVal('operator'), addrVal(operatorAKp.publicKey())],
-        ownerKp, ownerKp,
+        ownerKp, ownerKp, 'ac_role_g',
       );
       const hasRole = await readCall(server, contractId, 'has_role',
         [symVal('operator'), addrVal(operatorAKp.publicKey())], ownerKp.publicKey());
@@ -666,7 +720,7 @@ async function main() {
       await onChainCall(
         server, contractId, 'set_value',
         [addrVal(operatorAKp.publicKey()), u32Val(42)],
-        operatorAKp, operatorAKp,
+        operatorAKp, operatorAKp, 'value_set',
       );
       const val = await readCall(server, contractId, 'get_value', [], ownerKp.publicKey());
       if (Number(val) === 42) {
@@ -738,11 +792,11 @@ async function main() {
       // Grant pauser to B.
       await onChainCall(server, contractId, 'grant_role',
         [addrVal(ownerKp.publicKey()), symVal('pauser'), addrVal(pauserBKp.publicKey())],
-        ownerKp, ownerKp);
+        ownerKp, ownerKp, 'ac_role_g');
 
       // B pauses.
       await onChainCall(server, contractId, 'pause',
-        [addrVal(pauserBKp.publicKey())], pauserBKp, pauserBKp);
+        [addrVal(pauserBKp.publicKey())], pauserBKp, pauserBKp, 'ac_paused');
 
       const paused = await readCall(server, contractId, 'is_paused', [], ownerKp.publicKey());
       if (paused !== true) { pass = false; msg += `is_paused=false after pause; `; }
@@ -763,18 +817,18 @@ async function main() {
 
       // Owner unpauses.
       await onChainCall(server, contractId, 'unpause',
-        [addrVal(ownerKp.publicKey())], ownerKp, ownerKp);
+        [addrVal(ownerKp.publicKey())], ownerKp, ownerKp, 'ac_unpaus');
 
       const unpaused = await readCall(server, contractId, 'is_paused', [], ownerKp.publicKey());
       if (unpaused !== false) { pass = false; msg += `is_paused=true after unpause; `; }
 
       // Operator can set_value again.
       await onChainCall(server, contractId, 'set_value',
-        [addrVal(operatorAKp.publicKey()), u32Val(100)], operatorAKp, operatorAKp);
+        [addrVal(operatorAKp.publicKey()), u32Val(100)], operatorAKp, operatorAKp, 'value_set');
 
       // Pausing twice rejected with AlreadyPaused.
       await onChainCall(server, contractId, 'pause',
-        [addrVal(pauserBKp.publicKey())], pauserBKp, pauserBKp);
+        [addrVal(pauserBKp.publicKey())], pauserBKp, pauserBKp, 'ac_paused');
       const simDouble = await simCall(server, contractId, 'pause',
         [addrVal(pauserBKp.publicKey())], pauserBKp.publicKey());
       debugRejection('C6-double', simDouble);
@@ -783,7 +837,7 @@ async function main() {
 
       // Owner unpauses to restore state for later checks.
       await onChainCall(server, contractId, 'unpause',
-        [addrVal(ownerKp.publicKey())], ownerKp, ownerKp);
+        [addrVal(ownerKp.publicKey())], ownerKp, ownerKp, 'ac_unpaus');
 
       if (pass) msg = 'pause/unpause cycle, AlreadyPaused ✔';
     } catch (err) {
@@ -803,26 +857,26 @@ async function main() {
       // Owner sets operator's admin role to 'admin'.
       await onChainCall(server, contractId, 'set_role_admin',
         [addrVal(ownerKp.publicKey()), symVal('operator'), symVal('admin')],
-        ownerKp, ownerKp);
+        ownerKp, ownerKp, 'ac_adm_s');
 
       // Owner grants 'admin' to C.
       await onChainCall(server, contractId, 'grant_role',
         [addrVal(ownerKp.publicKey()), symVal('admin'), addrVal(adminCKp.publicKey())],
-        ownerKp, ownerKp);
+        ownerKp, ownerKp, 'ac_role_g');
 
       // C grants 'operator' to D.
       await onChainCall(server, contractId, 'grant_role',
         [addrVal(adminCKp.publicKey()), symVal('operator'), addrVal(operatorDKp.publicKey())],
-        adminCKp, adminCKp);
+        adminCKp, adminCKp, 'ac_role_g');
 
       // D can set_value.
       await onChainCall(server, contractId, 'set_value',
-        [addrVal(operatorDKp.publicKey()), u32Val(200)], operatorDKp, operatorDKp);
+        [addrVal(operatorDKp.publicKey()), u32Val(200)], operatorDKp, operatorDKp, 'value_set');
 
       // Owner moves admin role to 'pauser' (so 'admin' holders lose grant authority).
       await onChainCall(server, contractId, 'set_role_admin',
         [addrVal(ownerKp.publicKey()), symVal('operator'), symVal('pauser')],
-        ownerKp, ownerKp);
+        ownerKp, ownerKp, 'ac_adm_s');
 
       // C's next grant_role is rejected with Unauthorised.
       const simC = await simCall(server, contractId, 'grant_role',
@@ -853,7 +907,7 @@ async function main() {
       // Owner revokes D.
       await onChainCall(server, contractId, 'revoke_role',
         [addrVal(ownerKp.publicKey()), symVal('operator'), addrVal(operatorDKp.publicKey())],
-        ownerKp, ownerKp);
+        ownerKp, ownerKp, 'ac_role_r');
 
       const dHasRole = await readCall(server, contractId, 'has_role',
         [symVal('operator'), addrVal(operatorDKp.publicKey())], ownerKp.publicKey());
@@ -868,7 +922,7 @@ async function main() {
 
       // A renounces.
       await onChainCall(server, contractId, 'renounce_role',
-        [addrVal(operatorAKp.publicKey()), symVal('operator')], operatorAKp, operatorAKp);
+        [addrVal(operatorAKp.publicKey()), symVal('operator')], operatorAKp, operatorAKp, 'ac_renoun');
 
       const aHasRole = await readCall(server, contractId, 'has_role',
         [symVal('operator'), addrVal(operatorAKp.publicKey())], ownerKp.publicKey());
@@ -878,6 +932,7 @@ async function main() {
       if (aHasRole !== false) { pass = false; msg += `A still has operator after renounce; `; }
 
       // Revoking D again (non-member) succeeds without changing count.
+      // This is a no-op — no event is emitted and we do NOT tally it.
       await onChainCall(server, contractId, 'revoke_role',
         [addrVal(ownerKp.publicKey()), symVal('operator'), addrVal(operatorDKp.publicKey())],
         ownerKp, ownerKp);
@@ -899,67 +954,9 @@ async function main() {
     skipCheck('C8', 'revoke and renounce', 'C2 or C7 failed or skipped');
   }
 
-  // C9 — events
-  if (firstLedger != null) {
-    let pass = true;
-    let msg = '';
-    try {
-      const evResult = await getEvents(RPC_URL, {
-        startLedger: firstLedger,
-        filters: [{ type: 'contract', contractIds: [contractId] }],
-        limit: 200,
-      });
-
-      const events = evResult?.events ?? [];
-      log(`  Fetched ${events.length} events from ledger ${firstLedger}`);
-
-      // Collect topic[0] symbols from all events.
-      const topicNames = events.map((ev) => {
-        try {
-          const topics = ev.topic ?? [];
-          if (topics.length === 0) return null;
-          const t0 = xdr.ScVal.fromXDR(topics[0], 'base64');
-          return t0.switch().name === 'scvSymbol' ? t0.sym() : null;
-        } catch { return null; }
-      }).filter(Boolean);
-
-      // Required event types from this run.
-      const required = {
-        'ac_role_g': 'role-granted',
-        'ac_paused': 'paused',
-        'ac_unpaus': 'unpaused',
-        'ac_own_s': 'ownership-transfer-started',
-      };
-
-      const missing = [];
-      for (const [name, label] of Object.entries(required)) {
-        if (!topicNames.includes(name)) missing.push(`${label} (${name})`);
-      }
-
-      if (missing.length > 0) {
-        pass = false;
-        msg = `Missing events: ${missing.join(', ')}`;
-      }
-
-      // Check that the noop revoke in C8 produced no ac_role_r event beyond
-      // the legitimate revoke of D. We count ac_role_r events.
-      const revokedCount = topicNames.filter((t) => t === 'ac_role_r').length;
-      // We expect exactly 1 revoke event (D was revoked once; noop revoke emits nothing).
-      if (revokedCount !== 1) {
-        pass = false;
-        msg += `; expected 1 role-revoked event, found ${revokedCount}`;
-      }
-
-      if (pass) msg = `All expected events present; noop revoke emitted no event ✔`;
-      log(`  Event topics seen: ${[...new Set(topicNames)].join(', ')}`);
-    } catch (err) {
-      pass = false;
-      msg = `getEvents failed: ${err.message}`;
-    }
-    recordCheck('C9', 'events', pass, msg);
-  } else {
-    skipCheck('C9', 'events', 'firstLedger unknown');
-  }
+  // C9 — events: MOVED to run after C10 and C11 (see below). The events of
+  // ownership transfer (C10) and TTL (C11) do not exist when this check used
+  // to run; it now runs last, so every event of the run is already on chain.
 
   // C10 — ownership transfer
   {
@@ -977,7 +974,7 @@ async function main() {
       // Start transfer with valid duration.
       await onChainCall(server, contractId, 'transfer_ownership',
         [addrVal(ownerKp.publicKey()), addrVal(newOwnerKp.publicKey()), u32Val(500)],
-        ownerKp, ownerKp);
+        ownerKp, ownerKp, 'ac_own_s');
 
       // Wrong account accept rejected.
       const simWrong = await simCall(server, contractId, 'accept_ownership',
@@ -988,7 +985,7 @@ async function main() {
 
       // New owner accepts.
       await onChainCall(server, contractId, 'accept_ownership',
-        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp);
+        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp, 'ac_own_a');
 
       const newOwner = await readCall(server, contractId, 'owner', [], newOwnerKp.publicKey());
       if (newOwner !== newOwnerKp.publicKey()) {
@@ -1012,9 +1009,9 @@ async function main() {
 
       // New owner can pause.
       await onChainCall(server, contractId, 'pause',
-        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp);
+        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp, 'ac_paused');
       await onChainCall(server, contractId, 'unpause',
-        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp);
+        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp, 'ac_unpaus');
 
       // Test expired transfer: start a transfer with very short validity (10 ledgers),
       // wait for it to expire, then try to accept.
@@ -1023,7 +1020,7 @@ async function main() {
 
       await onChainCall(server, contractId, 'transfer_ownership',
         [addrVal(newOwnerKp.publicKey()), addrVal(outsiderKp.publicKey()), u32Val(10)],
-        newOwnerKp, newOwnerKp);
+        newOwnerKp, newOwnerKp, 'ac_own_s');
 
       log(`  Waiting for transfer to expire (target ledger ≈ ${expiryLedger})…`);
       await waitForLedger(expiryLedger, async () => {
@@ -1060,11 +1057,6 @@ async function main() {
         }),
       ).toXDR('base64');
 
-      // Build ledger key for operatorA's role member entry.
-      // The key type is AcKey::RoleMember(role, account) — we need to know
-      // the exact XDR shape. Since we can't reconstruct it without the Rust
-      // enum, we'll read all ledger entries and find contract data entries.
-      // For the instance TTL, we use getLedgerEntries.
       const entriesResult = await getLedgerEntries(RPC_URL, [instanceKey]);
       const entries = entriesResult?.entries ?? [];
 
@@ -1077,7 +1069,9 @@ async function main() {
         msg += `Could not read instance TTL; `;
       }
 
-      // Call bump_instance.
+      // Call bump_instance. This exercises the call path regardless of whether
+      // the TTL is below threshold (the test network usually has a fresh entry
+      // already well above the threshold; this cannot be forced in a single run).
       const curOwner = checks.find((c) => c.id === 'C10')?.pass ? newOwnerKp : ownerKp;
       await onChainCall(server, contractId, 'bump_instance', [], curOwner, curOwner);
 
@@ -1097,18 +1091,93 @@ async function main() {
             msg += `instance TTL not extended after bump (${instanceLiveUntilBefore}→${instanceLiveUntilAfter}); `;
           }
         } else {
-          msg += `instance already above threshold (${remainingBefore} ledgers remaining) — no extension needed; `;
+          // The instance already has more than the threshold of life left.
+          // bump_instance correctly did nothing, but we cannot observe an
+          // extension on this run. The unit tests (test_bump_instance_extends_ttl)
+          // prove the extension; this run proves only the call path works.
+          msg += `bump_instance: extension not observable this run — entry already had ` +
+            `${remainingBefore} ledgers of life left (threshold ${INSTANCE_THRESHOLD}); ` +
+            `extension is proven by unit tests, not by this run; `;
+        }
+      }
+
+      // bump_role on a live member: pauserB still holds the pauser role.
+      // Run the call on-chain and confirm has_role is still true afterwards.
+      // Also read liveUntilLedgerSeq before and after via getLedgerEntries.
+      //
+      // AcKey::RoleMember(role, account) encodes as:
+      //   ScVal::Map([{key: ScVal::Symbol("RoleMember"), val: ScVal::Vec([role, account])}])
+      const pauserRoleMemberKey = xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: new Address(contractId).toScAddress(),
+          key: xdr.ScVal.scvMap([
+            new xdr.ScMapEntry({
+              key: xdr.ScVal.scvSymbol('RoleMember'),
+              val: xdr.ScVal.scvVec([
+                xdr.ScVal.scvSymbol('pauser'),
+                new Address(pauserBKp.publicKey()).toScVal(),
+              ]),
+            }),
+          ]),
+          durability: xdr.ContractDataDurability.persistent(),
+        }),
+      ).toXDR('base64');
+
+      const memberBefore = await getLedgerEntries(RPC_URL, [pauserRoleMemberKey]);
+      const memberLiveBefore = memberBefore?.entries?.[0]?.liveUntilLedgerSeq ?? null;
+      log(`  Pauser B RoleMember liveUntilLedgerSeq before bump_role: ${memberLiveBefore ?? '(key not found)'}`);
+
+      // Call bump_role on a live member.
+      await onChainCall(server, contractId, 'bump_role',
+        [symVal('pauser'), addrVal(pauserBKp.publicKey())], curOwner, curOwner);
+
+      const memberAfter = await getLedgerEntries(RPC_URL, [pauserRoleMemberKey]);
+      const memberLiveAfter = memberAfter?.entries?.[0]?.liveUntilLedgerSeq ?? null;
+      log(`  Pauser B RoleMember liveUntilLedgerSeq after  bump_role: ${memberLiveAfter ?? '(key not found)'}`);
+
+      // Confirm pauserB still holds the role.
+      const bStillHasRole = await readCall(server, contractId, 'has_role',
+        [symVal('pauser'), addrVal(pauserBKp.publicKey())], curOwner.publicKey());
+      if (bStillHasRole !== true) {
+        pass = false;
+        msg += `bump_role on live member changed membership: has_role=${bStillHasRole}; `;
+      } else {
+        const latestLedger = await server.getLatestLedger();
+        const ROLE_THRESHOLD = 100_800;
+        const memberRemaining = memberLiveBefore != null
+          ? memberLiveBefore - latestLedger.sequence : null;
+        if (memberLiveBefore != null && memberLiveAfter != null) {
+          if (memberRemaining != null && memberRemaining < ROLE_THRESHOLD) {
+            if (memberLiveAfter > memberLiveBefore) {
+              msg += `bump_role on live member extended TTL (${memberLiveBefore}→${memberLiveAfter}) ✔; `;
+            } else {
+              pass = false;
+              msg += `bump_role on live member did not extend TTL (${memberLiveBefore}→${memberLiveAfter}); `;
+            }
+          } else {
+            // Same situation as the instance: member already above threshold.
+            msg += `bump_role(pauser B): member still has role ✔; TTL extension not observable ` +
+              `this run (${memberRemaining ?? '?'} ledgers remaining, threshold ${ROLE_THRESHOLD}); ` +
+              `proven by unit tests; `;
+          }
+        } else {
+          // Key may not be accessible (e.g. archival race); log but don't fail.
+          msg += `bump_role(pauser B): member still has role ✔; liveUntilLedgerSeq unreadable; `;
         }
       }
 
       // bump_role on a non-member is rejected with RoleNotFound.
       // operatorD was revoked in C8, so operatorD is a non-member now.
       const simBumpNonMember = await simCall(server, contractId, 'bump_role',
-        [symVal('operator'), addrVal(operatorDKp.publicKey())], ownerKp.publicKey());
+        [symVal('operator'), addrVal(operatorDKp.publicKey())], curOwner.publicKey());
       debugRejection('C11-bump-nonmember', simBumpNonMember);
       const bumpVerdict = judgeRejection(simBumpNonMember, 11); // RoleNotFound
       if (!bumpVerdict.pass) { pass = false; msg += `bump_role non-member: ${bumpVerdict.message}; `; }
       else msg += `bump_role(non-member) rejected with RoleNotFound ✔`;
+
+      log(`  What this check does not prove: that bump_instance or bump_role actually extended`);
+      log(`  the TTL this run if the entry was already above the library's threshold (~7 days).`);
+      log(`  The extension is proven by unit tests that read the real TTL values.`);
     } catch (err) {
       pass = false;
       msg = err.message;
@@ -1116,6 +1185,70 @@ async function main() {
     recordCheck('C11', 'TTL', pass, msg);
   } else {
     skipCheck('C11', 'TTL', 'C2 failed or skipped');
+  }
+
+  // C9 — events (runs last, after C10 and C11, so all events of the run exist)
+  //
+  // C9 moved here from between C8 and C10. The ownership events (ac_own_s,
+  // ac_own_a) are produced by C10 and cannot exist when C9 used to run. By
+  // running last, C9 can compare exact counts for every documented topic.
+  if (firstLedger != null) {
+    let pass = true;
+    let msg = '';
+    try {
+      // Fetch ALL events for this contract from the first ledger, paginating.
+      const { events, latestLedger: evLatest, pages } = await fetchAllContractEvents(
+        RPC_URL, contractId, firstLedger,
+      );
+      log(`  Fetched ${events.length} event(s) across ${pages} page(s), ` +
+        `startLedger=${firstLedger}, latestLedger=${evLatest}`);
+
+      // Count by topic name. decodeEventTopicName normalises Buffer to string.
+      const found = countEventsByTopic(events);
+
+      // Print unique topic names for diagnostics.
+      const uniqueTopics = [...found.keys()].sort();
+      log(`  Event topics seen: ${uniqueTopics.length > 0 ? uniqueTopics.join(', ') : '(none)'}`);
+
+      // Build a comparison table: expected (from tally) vs found (from chain).
+      const rows = [];
+      let anyMismatch = false;
+      for (const [topic, label] of Object.entries(EVENT_TOPICS)) {
+        const expected = eventTally.get(topic) ?? 0;
+        const actual = found.get(topic) ?? 0;
+        const match = expected === actual;
+        if (!match) anyMismatch = true;
+        rows.push({ topic, label, expected, actual, match });
+      }
+
+      log('');
+      log('  Topic            Exp  Got  Match');
+      log('  ─────────────────────────────────');
+      for (const { topic, expected, actual, match } of rows) {
+        const icon = match ? '✔' : '✖';
+        log(`  ${icon} ${topic.padEnd(12)}   ${String(expected).padStart(3)}  ${String(actual).padStart(3)}`);
+      }
+      log('');
+
+      if (anyMismatch) {
+        pass = false;
+        const mismatches = rows.filter((r) => !r.match)
+          .map((r) => `${r.topic}: expected ${r.expected}, found ${r.actual}`)
+          .join('; ');
+        msg = `Event count mismatches: ${mismatches}`;
+        // Add ledger range so a retention problem is visible.
+        msg += ` (startLedger=${firstLedger}, latestLedger=${evLatest})`;
+      } else {
+        const total = [...found.values()].reduce((a, b) => a + b, 0);
+        msg = `All ${total} event(s) matched expected counts ✔`;
+      }
+    } catch (err) {
+      pass = false;
+      msg = `getEvents failed: ${err.message}`;
+    }
+    recordCheck('C9', 'events (exact counts, runs last)', pass, msg);
+  } else {
+    skipCheck('C9', 'events', 'firstLedger unknown');
   }
 
   // ---------------------------------------------------------------------------

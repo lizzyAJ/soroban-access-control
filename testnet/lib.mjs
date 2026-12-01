@@ -750,6 +750,128 @@ export async function getEvents(rpcUrl, params, fetchFn = fetch) {
 }
 
 // ---------------------------------------------------------------------------
+// Event topic decoding
+// ---------------------------------------------------------------------------
+
+/**
+ * Decode the first topic of a contract event (a base64-XDR `ScVal`) into a
+ * plain JavaScript string.
+ *
+ * In this SDK, `scvSymbol.sym()` returns a `Buffer` once the ScVal has been
+ * decoded from XDR — comparing it with a string (`=== 'ac_role_g'`) is always
+ * false. This helper always returns a real string, or `null` when the topic is
+ * not a symbol or cannot be decoded. Never throws.
+ *
+ * @param {string} topicBase64 - base64 XDR of the topic ScVal
+ * @returns {string|null} the symbol as a string, or null
+ */
+export function decodeEventTopicName(topicBase64) {
+  if (typeof topicBase64 !== 'string' || topicBase64.length === 0) return null;
+  let scval;
+  try {
+    scval = xdr.ScVal.fromXDR(topicBase64, 'base64');
+  } catch {
+    return null;
+  }
+  try {
+    if (scval.switch().name !== 'scvSymbol') return null;
+    const sym = scval.sym();
+    // sym() may be a Buffer (XDR-decoded) or a string; normalise.
+    const name = Buffer.isBuffer(sym) ? sym.toString('utf8') : String(sym);
+    return typeof name === 'string' && name.length > 0 ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Count raw contract events by their first topic name.
+ *
+ * Each event of the raw `getEvents` response carries a `topic` array of
+ * base64-XDR ScVals. The first topic of every access-control / demo event is
+ * the event-name symbol (e.g. `ac_role_g`, `value_set`). Non-symbol or
+ * undecodable first topics are ignored.
+ *
+ * @param {Array<{topic: string[]}>} events - raw events from getEvents
+ * @returns {Map<string, number>} topic name → count
+ */
+export function countEventsByTopic(events) {
+  const counts = new Map();
+  if (!Array.isArray(events)) return counts;
+  for (const ev of events) {
+    const topics = ev?.topic;
+    if (!Array.isArray(topics) || topics.length === 0) continue;
+    const name = decodeEventTopicName(topics[0]);
+    if (name == null) continue;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return counts;
+}
+
+// ---------------------------------------------------------------------------
+// getEvents pagination
+// ---------------------------------------------------------------------------
+
+/** Upper bound on getEvents pages fetched for one run. */
+export const EVENTS_MAX_PAGES = 50;
+
+/**
+ * Fetch ALL events for a contract from `startLedger` onwards, following the
+ * `cursor` pagination of the raw JSON-RPC `getEvents` method until the RPC
+ * stops returning a cursor.
+ *
+ * @param {string} rpcUrl
+ * @param {string} contractId - C… address
+ * @param {number} startLedger - first ledger of the deploy
+ * @param {object} [opts]
+ * @param {function} [opts.fetchFn]
+ * @param {number} [opts.pageSize] - events per page (default 200)
+ * @param {number} [opts.maxPages] - safety bound (default EVENTS_MAX_PAGES)
+ * @returns {Promise<{ events: object[], latestLedger: number, pages: number }>}
+ * @throws {Error} when the page bound is hit (with the page count and the
+ *                 latest ledger, so a retention problem is visible)
+ */
+export async function fetchAllContractEvents(rpcUrl, contractId, startLedger, opts = {}) {
+  const {
+    fetchFn = fetch,
+    pageSize = 200,
+    maxPages = EVENTS_MAX_PAGES,
+  } = opts;
+
+  const all = [];
+  let cursor = null;
+  let latestLedger = null;
+  let pages = 0;
+
+  for (;;) {
+    if (pages >= maxPages) {
+      throw new Error(
+        `getEvents pagination hit the page bound (${maxPages} pages, ` +
+        `${all.length} events so far; latestLedger=${latestLedger}, ` +
+        `startLedger=${startLedger}). The run's event set is incomplete.`,
+      );
+    }
+    const params = {
+      startLedger,
+      filters: [{ type: 'contract', contractIds: [contractId] }],
+      limit: pageSize,
+    };
+    if (cursor != null) params.pagination = { cursor };
+    const result = await rpcCall(rpcUrl, 'getEvents', params, fetchFn);
+    if (result?.latestLedger != null) latestLedger = result.latestLedger;
+    const events = Array.isArray(result?.events) ? result.events : [];
+    all.push(...events);
+    pages += 1;
+    // The RPC returns a cursor when there are (likely) more pages.
+    const next = result?.cursor ?? null;
+    if (next == null || events.length === 0) break;
+    cursor = next;
+  }
+
+  return { events: all, latestLedger, pages };
+}
+
+// ---------------------------------------------------------------------------
 // Raw getTransaction shape note
 // ---------------------------------------------------------------------------
 

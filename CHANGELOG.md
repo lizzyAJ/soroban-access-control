@@ -584,3 +584,112 @@ Per the changelog rule, those entries are not edited.
 - Node offline tests: 60 total (46 before + 14 new in
   `derive-contract-id.test.mjs`), all passing.
 - `git diff main -- access-control/src contracts/demo/src` is empty.
+
+---
+
+## 2026-12-06 — Part 2c: fix C9 events check and make C11 honest
+
+### Why
+
+The second real test-network run (after the Part 2b fix) deployed successfully,
+verified the contract ID, and passed C1–C8, C10, and C11, but C9 (events)
+failed with:
+
+    Missing events: role-granted (ac_role_g), paused (ac_paused),
+    unpaused (ac_unpaus), ownership-transfer-started (ac_own_s);
+    expected 1 role-revoked event, found 0
+
+Two bugs in the harness, not in the contract:
+
+1. `xdr.ScVal.fromXDR(b64, 'base64').sym()` returns a `Buffer` in this SDK,
+   not a string. Comparing a Buffer with a string (`=== 'ac_role_g'`) is always
+   false. The "seen" log printed the event names correctly (Buffer.toString()
+   is called implicitly by string interpolation), but the checks compared a
+   Buffer to a string and found no matches. A failure message contradicting the
+   log line just above it is itself a bug.
+
+2. C9 ran between C8 and C10. The ownership transfer events (`ac_own_s`,
+   `ac_own_a`) are produced by C10 and cannot exist when C9 runs. The fix
+   is to run C9 after every other check.
+
+C11 also needed to be more honest: the second run saw the instance with about
+120,000 ledgers remaining (threshold 100,800), so `bump_instance` correctly
+did nothing, but the message "no extension needed" was vague. The fix reports
+the actual numbers and says explicitly that the extension is proven by unit
+tests.
+
+### Task 1 — Decode event topic names correctly
+
+Added to `testnet/lib.mjs`:
+
+- `decodeEventTopicName(topicBase64)`: decodes a base64-XDR `ScVal`; if it is
+  a symbol, converts via `buf.toString('utf8')` and returns a plain string;
+  returns `null` for non-symbols or decode errors; never throws.
+- `countEventsByTopic(events)`: walks the raw `getEvents` event array, calls
+  `decodeEventTopicName` on `ev.topic[0]`, and returns a `Map<string, number>`.
+
+### Task 2 — C9 runs last with exact counts and pagination
+
+The old C9 is replaced. The new C9:
+
+- Runs AFTER C10 and C11, so every on-chain call of the run is already on chain
+  before the events are queried.
+- Fetches events via `fetchAllContractEvents` (new pagination helper in
+  `lib.mjs`), following the cursor until exhausted, with an upper page bound.
+- Keeps an `eventTally` Map (one entry per documented topic, initialised to 0).
+  Every `onChainCall` that really changes state passes the event topic to
+  `tallyEvent(topic)`. No-op calls (noop revoke in C8) are not tallied.
+- Compares each topic's tally to the found count with exact equality. Prints a
+  labelled table (topic, expected, got, match). A mismatch prints the ledger
+  range so a retention problem is visible.
+- Also added `fetchAllContractEvents(rpcUrl, contractId, startLedger)` to
+  `lib.mjs` with `EVENTS_MAX_PAGES` guard and clear error on bound hit.
+
+### Task 3 — C11 is honest and slightly stronger
+
+- The pass message when the precondition was not met now says:
+  "extension not observable this run — entry already had N ledgers of life left
+  (threshold 100,800); extension is proven by unit tests, not by this run".
+- Added `bump_role` on a live member (pauserB, who still holds the pauser role
+  at this point in the run). The call is real (on-chain, not a simulation).
+  `has_role(pauser, pauserB)` is confirmed true afterwards.
+  `liveUntilLedgerSeq` for the `RoleMember` entry is printed before and after.
+  The key is built as `AcKey::RoleMember(role, account)` using the contracttype
+  tuple-variant XDR encoding:
+    `ScVal::Map([{key: "RoleMember", val: ScVal::Vec([role, account])}])`.
+  Same honest message applies if the entry is already above threshold.
+- Added one-line "what this check does not prove" note in both the console
+  output and in `docs/testnet.md`.
+
+### Task 4 — Tests
+
+Added `testnet/test/event-topics.test.mjs` (19 tests):
+
+- `decodeEventTopicName`: symbol decodes to string; strict-equal to string
+  literal (regression: Buffer === string is always false); non-symbol returns
+  null; garbage returns null; empty/null returns null; all ten documented topics
+  round-trip.
+- `countEventsByTopic`: returns Map; empty input; null/undefined; three
+  `ac_role_g` + one `ac_paused` → 3 and 1; non-symbol topics skipped; events
+  with no topic array skipped; all keys are strings, never Buffers; full mix of
+  documented topics counts correctly; topics beyond `topic[0]` are ignored.
+
+### Assumptions audited
+
+- The documented event topics in `docs/design.md` §7 (`ac_role_g`, `ac_role_r`,
+  `ac_renoun`, `ac_adm_s`, `ac_paused`, `ac_unpaus`, `ac_own_s`, `ac_own_a`,
+  `ac_own_c`) and `contracts/demo/src/lib.rs` (`value_set`) are cross-checked
+  against `access-control/src/events.rs`. All ten are present and consistent.
+- The `contracttype` encoding for a tuple enum variant with two fields uses
+  `ScVal::Map([{key: ScVal::Symbol(variant_name), val: ScVal::Vec([f1, f2])}])`.
+  Verified by building the key and running it through the XDR library.
+- `no-op` semantics: `revoke_role` on a non-member emits no event (design §3,
+  confirmed by test `test_revoke_role_no_op_emits_no_event`). The noop revoke
+  in C8 is therefore tallied as 0, and the total `ac_role_r` count is 1
+  (from the real revoke of D).
+
+### Counts
+
+- Rust tests: 83 (unchanged; no contract-source changes).
+- Node offline tests: 79 (60 before + 19 new in `event-topics.test.mjs`).
+- `git diff main -- access-control/src contracts/demo/src` is empty.

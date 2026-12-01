@@ -1,11 +1,15 @@
 # Test-network harness
 
-**Status: not yet run on the network.**
+**Status: not yet run to completion on the network.**
 
-2026-12-05 — the first real attempt stopped at the deploy: the harness read a
-`returnValue` field that the raw `getTransaction` result does not carry, so no
-contract ID could be determined. Fixed in the same part by deriving the ID
-locally (see pitfall 11 below); the network run has not been repeated yet.
+2026-12-05 — the first real attempt stopped at the deploy (Part 2b fixed that).
+
+2026-12-06 — the second attempt deployed successfully, verified the contract ID,
+and passed C1–C8, C10, and C11. C9 (events) failed because of two harness bugs:
+(1) `scVal.sym()` returns a `Buffer` after XDR decode, so string comparisons
+were always false, and (2) C9 ran before C10, so ownership events did not
+exist yet. Both bugs are fixed in Part 2c; the network run has not been
+repeated yet.
 
 ---
 
@@ -101,9 +105,9 @@ rejection check. Does not change pass/fail results.
 | C6 | Owner grants `pauser` to B; B pauses on-chain; `is_paused` is true; operator `set_value` is rejected with `Paused`; B's `unpause` is rejected with `Unauthorised`; owner unpauses; operator can `set_value` again; pausing twice is rejected with `AlreadyPaused`. |
 | C7 | Owner sets the `operator` role's admin to `admin`, grants `admin` to C; C grants `operator` to D on-chain; D can `set_value`. Owner then moves the admin role to `pauser`; C's next grant is rejected with `Unauthorised`. |
 | C8 | Owner revokes D on-chain (count decreases); A renounces on-chain; `has_role` and counts match. Revoking a non-member succeeds without changing the count. |
-| C9 | Raw JSON-RPC `getEvents` for the contract ID confirms that role-granted, paused, unpaused, and ownership events are present with their documented topic names; the noop revoke in C8 produced no role-revoked event. |
+| C9 | Raw JSON-RPC `getEvents` for the contract ID, paginating until the cursor is exhausted, confirms that the count of events for every documented topic (`ac_role_g`, `ac_role_r`, `ac_renoun`, `ac_adm_s`, `ac_paused`, `ac_unpaus`, `ac_own_s`, `ac_own_a`, `ac_own_c`, `value_set`) exactly matches the number of on-chain calls that actually changed state. The noop revoke in C8 appears as 0 `ac_role_r` events from that transaction (the total count matches the one real revoke only). **C9 runs last**, after C10 and C11, so all events of the run exist when this check queries the network. |
 | C10 | Owner starts a transfer to a new owner; accepting from the wrong account is rejected with `Unauthorised`; new owner accepts; `owner()` returns the new owner; old owner's `pause` and `transfer_ownership` are rejected with `Unauthorised`; new owner can pause and unpause. A transfer with very short validity is started, the script waits for expiry on the ledger sequence, and the accept is rejected with `TransferExpired`. A duration of 0 is rejected with `InvalidDuration`. |
-| C11 | `liveUntilLedgerSeq` of the contract instance entry is read before and after `bump_instance`. If the remaining life was below the library's threshold, an increase is asserted; if already above it, the script reports "no extension needed". `bump_role` on a non-member is rejected with `RoleNotFound`. |
+| C11 | `liveUntilLedgerSeq` of the contract instance entry is read before and after `bump_instance`. If the remaining life was below the library's threshold, an increase is asserted; if already above it, the script reports the honest message: "extension not observable this run — entry already had N ledgers of life left; extension is proven by unit tests, not by this run". `bump_role` is called on a live role member (pauserB), and `has_role` is confirmed true afterwards; `liveUntilLedgerSeq` is printed before and after. `bump_role` on a non-member is rejected with `RoleNotFound`. **What this check does not prove:** that `bump_instance` or `bump_role` actually extended the TTL if the entry was already above the library's threshold (~7 days). That is proven by unit tests that read the real TTL values. |
 
 ---
 
@@ -205,3 +209,18 @@ ID, the deploy transaction hash, and the simulation error.
 Set `HARNESS_DEBUG_RPC=1` to print the top-level keys of every raw
 `getTransaction` result (keys only, never the XDR). Useful when the network
 returns an unexpected response shape.
+
+### 13 — `scVal.sym()` returns a Buffer after XDR decode
+
+`xdr.ScVal.scvSymbol('name').sym()` returns a plain JavaScript string when the
+value is constructed directly. After round-tripping through XDR (`.toXDR('base64')`
+then `.fromXDR(..., 'base64')`), `sym()` returns a **`Buffer`**. Comparing a
+Buffer with a string (`buffer === 'ac_role_g'`) is always false. Convert with
+`buffer.toString('utf8')` before comparing, or use `decodeEventTopicName(topicBase64)`
+which always returns a plain string.
+
+### 14 — Events produced by later checks do not exist yet
+
+If C9 runs before C10, the ownership transfer events (`ac_own_s`, `ac_own_a`)
+have not been produced yet. C9 now runs last, after C10 and C11, so all events
+of a full run are present when it queries the network.
