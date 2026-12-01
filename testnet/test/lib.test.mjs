@@ -6,7 +6,7 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,6 +15,7 @@ import {
   nativeToScVal,
   Address,
   Keypair,
+  StrKey,
   Networks,
   Operation,
   TransactionBuilder,
@@ -37,6 +38,9 @@ import {
   sha256,
   sha256hex,
   DEMO_WASM_FILENAME,
+  fetchAllContractEvents,
+  EVENTS_MAX_PAGES,
+  roleMemberLedgerKey,
 } from '../lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -668,5 +672,279 @@ describe('sha256', () => {
   test('known SHA-256 of empty string', () => {
     const hex = sha256hex(Buffer.alloc(0));
     assert.equal(hex, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. fetchAllContractEvents — offline pagination tests
+//
+// All tests use a fake fetchFn that records every request body.  No network
+// calls are made.
+// ---------------------------------------------------------------------------
+
+// A fake contract address generated from known bytes; never a live contract ID.
+// Using StrKey.encodeContract avoids hardcoding a string that the
+// no-contract-ids test would flag.
+const FAKE_CONTRACT_ID = StrKey.encodeContract(Buffer.from('0000000000000000000000000000000000000000000000000000000000000001', 'hex'));
+
+/**
+ * Build a fake fetch function that returns pages of events in order.
+ * `pages` is an array of arrays of event objects.
+ * Each page result carries a `cursor` string equal to `"cursor-N"` (where N
+ * is the 1-based page index) unless it is the last full page — a page shorter
+ * than pageSize or the final page never carries a cursor in the fake.
+ *
+ * The recorded bodies are attached as `fakeFetch.bodies`.
+ */
+function makeEventsFakeFetch(pages, pageSize) {
+  const bodies = [];
+  let call = 0;
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    bodies.push(body);
+    const pageIdx = call++;
+    const events = pages[pageIdx] ?? [];
+    // Only send a cursor when this page is "full" and there are more pages.
+    const isFullPage = events.length === pageSize;
+    const hasMore = pageIdx < pages.length - 1;
+    const cursor = isFullPage && hasMore ? `cursor-${pageIdx + 1}` : undefined;
+    const result = { events, latestLedger: 1000 };
+    if (cursor != null) result.cursor = cursor;
+    return {
+      json: async () => ({ jsonrpc: '2.0', id: 1, result }),
+    };
+  };
+  fakeFetch.bodies = bodies;
+  return fakeFetch;
+}
+
+describe('fetchAllContractEvents — pagination', () => {
+  const CONTRACT_ID = FAKE_CONTRACT_ID;
+  const START_LEDGER = 100;
+
+  test('3 pages (2+2+1 events at pageSize=2): all 5 events returned, pages=3', async () => {
+    const page1 = [{ id: 'e1', topic: [] }, { id: 'e2', topic: [] }];
+    const page2 = [{ id: 'e3', topic: [] }, { id: 'e4', topic: [] }];
+    const page3 = [{ id: 'e5', topic: [] }];
+    const fakeFetch = makeEventsFakeFetch([page1, page2, page3], 2);
+
+    const { events, pages } = await fetchAllContractEvents(
+      'http://fake', CONTRACT_ID, START_LEDGER,
+      { fetchFn: fakeFetch, pageSize: 2 },
+    );
+
+    assert.equal(events.length, 5, 'all 5 events collected');
+    assert.equal(pages, 3, '3 pages fetched');
+    assert.deepEqual(events.map((e) => e.id), ['e1', 'e2', 'e3', 'e4', 'e5']);
+  });
+
+  test('request 1 has startLedger and pagination.limit and no pagination.cursor', async () => {
+    const page1 = [{ id: 'e1', topic: [] }, { id: 'e2', topic: [] }];
+    const page2 = [{ id: 'e3', topic: [] }];
+    const fakeFetch = makeEventsFakeFetch([page1, page2], 2);
+
+    await fetchAllContractEvents(
+      'http://fake', CONTRACT_ID, START_LEDGER,
+      { fetchFn: fakeFetch, pageSize: 2 },
+    );
+
+    const firstBody = fakeFetch.bodies[0];
+    assert.ok(firstBody, 'first request body must exist');
+    const params = firstBody.params;
+    assert.equal(params.startLedger, START_LEDGER, 'first request has startLedger');
+    assert.equal(params.pagination?.limit, 2, 'first request has pagination.limit');
+    assert.equal(params.pagination?.cursor, undefined, 'first request has no pagination.cursor');
+    assert.equal(params.limit, undefined, 'first request has no top-level limit key');
+  });
+
+  test('requests 2 and 3 have pagination.cursor, no startLedger, no top-level limit', async () => {
+    const page1 = [{ id: 'e1', topic: [] }, { id: 'e2', topic: [] }];
+    const page2 = [{ id: 'e3', topic: [] }, { id: 'e4', topic: [] }];
+    const page3 = [{ id: 'e5', topic: [] }];
+    const fakeFetch = makeEventsFakeFetch([page1, page2, page3], 2);
+
+    await fetchAllContractEvents(
+      'http://fake', CONTRACT_ID, START_LEDGER,
+      { fetchFn: fakeFetch, pageSize: 2 },
+    );
+
+    // Request 2 (index 1)
+    const r2 = fakeFetch.bodies[1].params;
+    assert.equal(r2.startLedger, undefined, 'request 2 has no startLedger');
+    assert.equal(r2.limit, undefined, 'request 2 has no top-level limit');
+    assert.equal(r2.pagination?.cursor, 'cursor-1', 'request 2 cursor = cursor from page 1');
+    assert.equal(r2.pagination?.limit, 2, 'request 2 has pagination.limit');
+
+    // Request 3 (index 2)
+    const r3 = fakeFetch.bodies[2].params;
+    assert.equal(r3.startLedger, undefined, 'request 3 has no startLedger');
+    assert.equal(r3.limit, undefined, 'request 3 has no top-level limit');
+    assert.equal(r3.pagination?.cursor, 'cursor-2', 'request 3 cursor = cursor from page 2');
+    assert.equal(r3.pagination?.limit, 2, 'request 3 has pagination.limit');
+  });
+
+  test('single short page stops after one request', async () => {
+    const page1 = [{ id: 'e1', topic: [] }]; // only 1 event, pageSize=2
+    const fakeFetch = makeEventsFakeFetch([page1], 2);
+
+    const { events, pages } = await fetchAllContractEvents(
+      'http://fake', CONTRACT_ID, START_LEDGER,
+      { fetchFn: fakeFetch, pageSize: 2 },
+    );
+
+    assert.equal(events.length, 1);
+    assert.equal(pages, 1, 'stopped after one page');
+    assert.equal(fakeFetch.bodies.length, 1, 'only one request was made');
+  });
+
+  test('page bound throws when fake keeps returning full pages with cursors', async () => {
+    // Every page is "full" and carries a cursor, so pagination never stops.
+    const infiniteFetch = async (_url, opts) => {
+      const events = [{ id: 'x', topic: [] }, { id: 'y', topic: [] }];
+      return {
+        json: async () => ({
+          jsonrpc: '2.0', id: 1,
+          result: { events, cursor: 'next', latestLedger: 1000 },
+        }),
+      };
+    };
+
+    await assert.rejects(
+      fetchAllContractEvents(
+        'http://fake', CONTRACT_ID, START_LEDGER,
+        { fetchFn: infiniteFetch, pageSize: 2, maxPages: 3 },
+      ),
+      (err) => {
+        assert.match(err.message, /page bound/);
+        assert.match(err.message, /3 pages/);
+        return true;
+      },
+    );
+  });
+
+  test('empty first page stops immediately (no cursor needed)', async () => {
+    const fakeFetch = makeEventsFakeFetch([[]], 2);
+    const { events, pages } = await fetchAllContractEvents(
+      'http://fake', CONTRACT_ID, START_LEDGER,
+      { fetchFn: fakeFetch, pageSize: 2 },
+    );
+    assert.equal(events.length, 0);
+    assert.equal(pages, 1);
+    assert.equal(fakeFetch.bodies.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. roleMemberLedgerKey — offline tests
+// ---------------------------------------------------------------------------
+
+describe('roleMemberLedgerKey', () => {
+  const CONTRACT_ID = FAKE_CONTRACT_ID;
+
+  test('returns a base64 string', () => {
+    const kp = Keypair.random();
+    const key = roleMemberLedgerKey(CONTRACT_ID, 'pauser', kp.publicKey());
+    assert.equal(typeof key, 'string');
+    // base64: only valid base64 characters
+    assert.match(key, /^[A-Za-z0-9+/]+=*$/);
+  });
+
+  test('XDR decodes to a contractData LedgerKey with Vec([RoleMember, role, address])', () => {
+    const kp = Keypair.random();
+    const key64 = roleMemberLedgerKey(CONTRACT_ID, 'operator', kp.publicKey());
+    const ledgerKey = xdr.LedgerKey.fromXDR(key64, 'base64');
+
+    // Must be contractData arm
+    assert.equal(ledgerKey.switch().name, 'contractData');
+    const cd = ledgerKey.contractData();
+
+    // Key must be a Vec
+    const scKey = cd.key();
+    assert.equal(scKey.switch().name, 'scvVec', 'key is an ScvVec, not a map');
+
+    const items = scKey.vec();
+    assert.equal(items.length, 3, 'vec has 3 items');
+
+    // First item: Symbol("RoleMember")
+    assert.equal(items[0].switch().name, 'scvSymbol');
+    const sym0 = items[0].sym();
+    const sym0Str = Buffer.isBuffer(sym0) ? sym0.toString('utf8') : String(sym0);
+    assert.equal(sym0Str, 'RoleMember');
+
+    // Second item: Symbol(role)
+    assert.equal(items[1].switch().name, 'scvSymbol');
+    const sym1 = items[1].sym();
+    const sym1Str = Buffer.isBuffer(sym1) ? sym1.toString('utf8') : String(sym1);
+    assert.equal(sym1Str, 'operator');
+
+    // Third item: Address
+    assert.equal(items[2].switch().name, 'scvAddress');
+
+    // Durability must be persistent
+    assert.equal(cd.durability().name, 'persistent');
+  });
+
+  test('durability is persistent', () => {
+    const kp = Keypair.random();
+    const key64 = roleMemberLedgerKey(CONTRACT_ID, 'admin', kp.publicKey());
+    const ledgerKey = xdr.LedgerKey.fromXDR(key64, 'base64');
+    assert.equal(ledgerKey.contractData().durability().name, 'persistent');
+  });
+
+  test('snapshot file under test_snapshots/ confirms the vec shape matches', () => {
+    // Find a snapshot file that contains "RoleMember" by searching the folder,
+    // so the test does not break if file names change.
+    const snapshotDir = resolve(REPO_ROOT, 'contracts', 'demo', 'test_snapshots', 'test');
+
+    const files = readdirSync(snapshotDir);
+    const matchingFile = files.find((f) => {
+      try {
+        return readFileSync(join(snapshotDir, f), 'utf8').includes('RoleMember');
+      } catch {
+        return false;
+      }
+    });
+    assert.ok(matchingFile, `No snapshot file containing "RoleMember" found in ${snapshotDir}`);
+
+    const snap = JSON.parse(readFileSync(join(snapshotDir, matchingFile), 'utf8'));
+
+    // Find the first ledger entry whose key contains a "vec" with a "RoleMember" symbol.
+    function findRoleMemberEntry(obj) {
+      if (obj == null || typeof obj !== 'object') return null;
+      if (Array.isArray(obj)) {
+        for (const item of obj) {
+          const r = findRoleMemberEntry(item);
+          if (r) return r;
+        }
+        return null;
+      }
+      // Check if this object is an entry with the right shape.
+      const key = obj.key ?? obj.contract_data?.key;
+      if (key?.vec) {
+        const vec = key.vec;
+        if (Array.isArray(vec) && vec[0]?.symbol === 'RoleMember') {
+          return obj;
+        }
+      }
+      for (const v of Object.values(obj)) {
+        const r = findRoleMemberEntry(v);
+        if (r) return r;
+      }
+      return null;
+    }
+
+    const entry = findRoleMemberEntry(snap);
+    assert.ok(entry, `No RoleMember entry found in snapshot ${matchingFile}`);
+
+    // The key shape must be a vec.
+    const rawKey = entry.key ?? entry.contract_data?.key;
+    assert.ok(rawKey?.vec, 'snapshot key is a vec');
+    assert.equal(rawKey.vec[0]?.symbol, 'RoleMember', 'first item is Symbol("RoleMember")');
+
+    // The durability must be persistent (check at the entry level).
+    // Snapshots encode durability as `"durability": "persistent"` on the
+    // contract_data wrapper or on the entry itself.
+    const durability = entry.durability ?? entry.contract_data?.durability;
+    assert.equal(durability, 'persistent', 'durability is persistent');
   });
 });
