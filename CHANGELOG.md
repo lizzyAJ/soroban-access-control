@@ -828,3 +828,78 @@ No live pass counts, results, or contract IDs were written into any doc.
 - Rust tests: 83 (unchanged; no contract-source changes).
 - Node offline tests: 89 (79 before + 10 new).
 - `git diff main -- access-control/src contracts/demo/src` is empty.
+
+---
+
+## 2026-12-01 — Part 3: record real testnet evidence
+
+### Why
+
+All 11 harness checks passed in the first complete run after the Part 2d
+fixes. This part records that evidence honestly, updates the guard test to
+allow the deployed contract ID in a fixed set of documentation files, and
+brings the README and claims-audit up to date.
+
+### Task 1 — `docs/testnet-run.md` (new file)
+
+Created with:
+
+- Run environment: Stellar testnet, `testnet/run.mjs`, `@stellar/stellar-sdk`
+  13.3.0, Node v24.
+- WASM: `soroban_access_demo.wasm`, 29,587 bytes,
+  SHA-256 `94b0d21b7df8c47d6e03fe9e5901b23e9c26ff8babff5e1debd430847bd4d2fa`.
+- Contract ID and explorer link; deploy salt and first ledger (6013400).
+- Results table (C1–C11): all PASS, with the error codes seen and what each
+  check proved.
+- C9 event-count table: all 10 topics matched exactly (20 events total).
+- C11 TTL note: instance and RoleMember entries had 120,922 and 120,924
+  ledgers remaining (above the 100,800 threshold), so the bump correctly did
+  nothing. The extension is not shown by this run; unit tests prove it.
+- All 24 on-chain transactions as explorer links.
+- Reproduction instructions (exact commands from `docs/testnet.md`).
+- "What this run does not prove" section: TTL extension, single-run caveat,
+  testnet only, demo/unaudited caveat, presence vs absence of bugs.
+
+### Task 2 — no-contract-ids guard updated
+
+Added `DEPLOYED_CONTRACT_ID` constant and `ALLOWED_FILES` set to
+`testnet/test/no-contract-ids.test.mjs`. The deployed ID may appear only in
+`docs/testnet-run.md`, `README.md`, `docs/claims-audit.md`, and the test
+file itself. Any other ID, or this ID in any other file, still fails.
+
+Added 7 unit tests in a new `describe` block: allowed files pass; a
+src-like path fails; a non-allowlisted testnet/ path fails; a different
+well-formed ID in an allowed file fails; a different ID anywhere fails.
+Fake IDs are built via `StrKey.encodeContract` to avoid hardcoded strings.
+
+Updated `scripts/check_claims.sh` to accept `live (testnet)` as a valid
+row status and allow it (alongside `not yet run`) in the live-network row
+check.
+
+### Task 3 — README "Testnet evidence" section
+
+Added a `Testnet evidence` bullet in "Status and limits" with the contract
+explorer link, a link to `docs/testnet-run.md`, and a one-line limits note.
+Updated the top-level status note to reference the passed run. The
+"Not audited" and "Not deployed on mainnet" bullets are retained.
+
+### Task 4 — `docs/claims-audit.md` updated
+
+Added `live (testnet)` to the status legend. Updated rows 65–75 (C1–C11)
+from `not yet run` to `live (testnet)` with references to
+`docs/testnet-run.md`. Row 75 (C11) notes that the TTL extension was not
+observable and is proven only by unit tests. Rows 16 (not on mainnet) and
+43 (not audited) remain `not yet run`.
+
+### Task 5 — ROADMAP and CHANGELOG
+
+Moved the testnet-run and docs-evidence items from "Next" to "Today" in
+`ROADMAP.md`. Remaining "Next" item: fixes for anything a review finds.
+
+No contract source was changed. `git diff main -- access-control/src
+contracts/demo/src` is empty.
+
+### Counts
+
+- Rust tests: 83 (unchanged).
+- Node offline tests: 96 (89 before + 7 new in `no-contract-ids.test.mjs`).
