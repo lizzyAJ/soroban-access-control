@@ -809,6 +809,43 @@ export function countEventsByTopic(events) {
 }
 
 // ---------------------------------------------------------------------------
+// Role-entry ledger key builder
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the XDR `LedgerKey.contractData` for an `AcKey::RoleMember(role, account)`
+ * storage entry.
+ *
+ * The Soroban `#[contracttype]` macro encodes a tuple-enum variant as a
+ * `ScVal::Vec([Symbol(variant), ...fields])`.  The snapshot files under
+ * `contracts/demo/test_snapshots/` confirm this shape:
+ *   `"key": {"vec": [{"symbol": "RoleMember"}, {"symbol": "<role>"}, {"address": "..."}]}`
+ *   `"durability": "persistent"`
+ *
+ * The previous inline code in run.mjs used an `ScVal::Map`, which is wrong and
+ * causes a "key not found" error from getLedgerEntries.
+ *
+ * @param {string} contractId       - C… contract address
+ * @param {string} role             - role name, e.g. `"pauser"`
+ * @param {string} accountAddress   - G… or C… address of the member
+ * @returns {string} base64-encoded XDR `LedgerKey`
+ */
+export function roleMemberLedgerKey(contractId, role, accountAddress) {
+  const key = xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Address(contractId).toScAddress(),
+      key: xdr.ScVal.scvVec([
+        xdr.ScVal.scvSymbol('RoleMember'),
+        xdr.ScVal.scvSymbol(role),
+        new Address(accountAddress).toScVal(),
+      ]),
+      durability: xdr.ContractDataDurability.persistent(),
+    }),
+  );
+  return key.toXDR('base64');
+}
+
+// ---------------------------------------------------------------------------
 // getEvents pagination
 // ---------------------------------------------------------------------------
 
@@ -838,6 +875,7 @@ export async function fetchAllContractEvents(rpcUrl, contractId, startLedger, op
     maxPages = EVENTS_MAX_PAGES,
   } = opts;
 
+  const filters = [{ type: 'contract', contractIds: [contractId] }];
   const all = [];
   let cursor = null;
   let latestLedger = null;
@@ -851,20 +889,32 @@ export async function fetchAllContractEvents(rpcUrl, contractId, startLedger, op
         `startLedger=${startLedger}). The run's event set is incomplete.`,
       );
     }
-    const params = {
-      startLedger,
-      filters: [{ type: 'contract', contractIds: [contractId] }],
-      limit: pageSize,
-    };
-    if (cursor != null) params.pagination = { cursor };
+
+    // First request: send startLedger and no cursor.
+    // Follow-up requests: send cursor only — the RPC rejects startLedger+cursor.
+    let params;
+    if (cursor == null) {
+      params = {
+        startLedger,
+        filters,
+        pagination: { limit: pageSize },
+      };
+    } else {
+      params = {
+        filters,
+        pagination: { cursor, limit: pageSize },
+      };
+    }
+
     const result = await rpcCall(rpcUrl, 'getEvents', params, fetchFn);
     if (result?.latestLedger != null) latestLedger = result.latestLedger;
     const events = Array.isArray(result?.events) ? result.events : [];
     all.push(...events);
     pages += 1;
-    // The RPC returns a cursor when there are (likely) more pages.
+
+    // Stop when: no events on this page, fewer events than a full page, or no cursor.
     const next = result?.cursor ?? null;
-    if (next == null || events.length === 0) break;
+    if (events.length === 0 || events.length < pageSize || next == null) break;
     cursor = next;
   }
 

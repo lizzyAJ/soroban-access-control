@@ -57,6 +57,7 @@ import {
   decodeEventTopicName,
   countEventsByTopic,
   fetchAllContractEvents,
+  roleMemberLedgerKey,
   SCREEN_MAX,
   SUMMARY_MAX,
 } from './lib.mjs';
@@ -226,6 +227,7 @@ async function preflight() {
       'rpcGetTransaction', 'pollTransaction', 'getSimAuth', 'withSimAuth',
       'extractContractErrorCodes', 'judgeRejection', 'buildDeployOperation',
       'fundAccount', 'callWithAuth', 'deriveContractId', 'rawResultKeys',
+      'roleMemberLedgerKey',
     ];
     const missing = required.filter((n) => typeof lib[n] !== 'function');
     if (missing.length === 0) {
@@ -1105,27 +1107,19 @@ async function main() {
       // Run the call on-chain and confirm has_role is still true afterwards.
       // Also read liveUntilLedgerSeq before and after via getLedgerEntries.
       //
-      // AcKey::RoleMember(role, account) encodes as:
-      //   ScVal::Map([{key: ScVal::Symbol("RoleMember"), val: ScVal::Vec([role, account])}])
-      const pauserRoleMemberKey = xdr.LedgerKey.contractData(
-        new xdr.LedgerKeyContractData({
-          contract: new Address(contractId).toScAddress(),
-          key: xdr.ScVal.scvMap([
-            new xdr.ScMapEntry({
-              key: xdr.ScVal.scvSymbol('RoleMember'),
-              val: xdr.ScVal.scvVec([
-                xdr.ScVal.scvSymbol('pauser'),
-                new Address(pauserBKp.publicKey()).toScVal(),
-              ]),
-            }),
-          ]),
-          durability: xdr.ContractDataDurability.persistent(),
-        }),
-      ).toXDR('base64');
+      // AcKey::RoleMember(role, account) encodes as a Vec, not a Map:
+      //   ScVal::Vec([Symbol("RoleMember"), Symbol(role), Address(account)])
+      // This matches the snapshot files under contracts/demo/test_snapshots/.
+      const pauserRoleMemberKey = roleMemberLedgerKey(contractId, 'pauser', pauserBKp.publicKey());
 
       const memberBefore = await getLedgerEntries(RPC_URL, [pauserRoleMemberKey]);
       const memberLiveBefore = memberBefore?.entries?.[0]?.liveUntilLedgerSeq ?? null;
       log(`  Pauser B RoleMember liveUntilLedgerSeq before bump_role: ${memberLiveBefore ?? '(key not found)'}`);
+
+      if (memberLiveBefore == null) {
+        pass = false;
+        msg += `bump_role: could not read liveUntilLedgerSeq for pauser B's RoleMember entry before bump — key not found; `;
+      }
 
       // Call bump_role on a live member.
       await onChainCall(server, contractId, 'bump_role',
@@ -1155,14 +1149,20 @@ async function main() {
               msg += `bump_role on live member did not extend TTL (${memberLiveBefore}→${memberLiveAfter}); `;
             }
           } else {
-            // Same situation as the instance: member already above threshold.
-            msg += `bump_role(pauser B): member still has role ✔; TTL extension not observable ` +
-              `this run (${memberRemaining ?? '?'} ledgers remaining, threshold ${ROLE_THRESHOLD}); ` +
-              `proven by unit tests; `;
+            // The entry already has more than the threshold of life left.
+            // bump_role correctly does nothing, so the extension is not observable
+            // on this run. Only the sandboxed unit tests prove the extension.
+            msg += `bump_role(pauser B): member still has role ✔; ` +
+              `extension not observable this run: remaining life ${memberRemaining ?? '?'} ` +
+              `is above threshold ${ROLE_THRESHOLD}; ` +
+              `unit tests cover the extension; `;
           }
+        } else if (memberLiveBefore == null) {
+          // Already handled above with a FAIL.
+          msg += `bump_role(pauser B): member still has role ✔; liveUntilLedgerSeq unreadable before bump; `;
         } else {
-          // Key may not be accessible (e.g. archival race); log but don't fail.
-          msg += `bump_role(pauser B): member still has role ✔; liveUntilLedgerSeq unreadable; `;
+          // After-bump read failed; not fatal but noted.
+          msg += `bump_role(pauser B): member still has role ✔; liveUntilLedgerSeq unreadable after bump; `;
         }
       }
 
