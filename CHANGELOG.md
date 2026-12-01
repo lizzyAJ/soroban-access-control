@@ -455,3 +455,132 @@ offline tests that CI can verify without a network connection.
 ### Not changed
 
 - `access-control/src/` and `contracts/demo/src/` — zero modifications.
+
+---
+
+## 2026-12-05 — Part 2b: local contract-ID derivation and returnValue audit
+
+### Why
+
+The first real test-network attempt got through preflight, funding, WASM upload, and
+the deploy transaction, then stopped:
+
+    Fatal error: Deploy returned no value — cannot determine contract ID
+
+The harness read `pollResult.returnValue` on the raw `getTransaction` result.
+That field does not exist on the raw result. The SDK's `parseTransactionInfo`
+builds it by decoding `resultMetaXdr` via `meta.v3().sorobanMeta().returnValue()`,
+but that parse throws on current test-network metadata and is exactly what the
+harness was written to avoid. The same field was also read by `decodeReturnValue`
+in `lib.mjs`. Both uses were broken from the start.
+
+### Task 1 — Derive the contract ID locally
+
+Added `deriveContractId({ networkPassphrase, deployerAddress, salt })` to
+`testnet/lib.mjs`. It builds the exact same preimage the Soroban host uses:
+
+    networkId        = SHA-256(networkPassphrase)
+    preimage.address = deployerAddress (ScAddress)
+    preimage.salt    = 32-byte random salt
+    hashIdPreimage   = HashIdPreimage::envelopeTypeContractId { networkId, preimage }
+    contractId       = SHA-256(hashIdPreimage.toXDR())
+    address          = StrKey.encodeContract(contractId)
+
+XDR types used: `HashIdPreimage.envelopeTypeContractId`,
+`HashIdPreimageContractId`, `ContractIdPreimage.contractIdPreimageFromAddress`,
+`ContractIdPreimageFromAddress`. All verified against the installed
+`@stellar/stellar-base` source before writing.
+
+`buildDeployOperation` already passes the deployer address as the `address`
+field of `Operation.createCustomContract`, which the SDK uses for the
+`contractIdPreimage`. Verified in a test: the operation's preimage address and
+salt match the arguments to `buildDeployOperation`.
+
+The deploy function uses `pollResult.ledger` for the first ledger (this field
+IS present on the raw result, as confirmed by the Soroban RPC spec and the SDK
+source: `parseTransactionInfo` copies it verbatim from `raw.ledger`).
+
+The salt is printed before the transaction is submitted so the deploy is
+identifiable even if submission or polling fails. If verification fails, the
+fatal message includes the derived ID, the deploy transaction hash, and the
+simulation error.
+
+After the deploy transaction succeeds, the derived contract ID is verified by
+a read-only simulation of `owner()`. Only a verified ID is printed and used.
+
+### Task 2 — Offline tests
+
+Added `testnet/test/derive-contract-id.test.mjs` (14 tests):
+
+- `deriveContractId` returns a 56-character string starting with `C`.
+- `deriveContractId` decodes to a 32-byte buffer via `StrKey.decodeContract`.
+- Deterministic with the same inputs.
+- Changes when the salt changes.
+- Changes when the deployer changes.
+- Changes when the network passphrase changes.
+- Matches an independent computation in the test using plain
+  `crypto.createHash('sha256')` and the xdr classes step-by-step (not calling
+  `deriveContractId` again).
+- The XDR bytes hashed are those of `HashIdPreimage` (non-trivial size).
+- `buildDeployOperation` uses the deployer address as the preimage address.
+- `buildDeployOperation` carries the same salt in the operation.
+- A different salt in the operation yields a different derived ID.
+- A fake raw SUCCESS result with no `returnValue` field yields `ledger` and no error.
+- `run.mjs` no longer reads `pollResult.returnValue` (source text scan).
+- `lib.mjs` no longer exports `decodeReturnValue` (import check).
+- `deriveContractId` needs no network and no raw result.
+
+Existing tests in `lib.test.mjs` updated: removed the misleading
+`returnValue` field from the three fake raw results used as fixtures (those
+fixtures implied `returnValue` is a raw-result field, which it is not).
+
+### Task 3 — Assumptions audited
+
+Every field read from a raw `getTransaction` result was checked:
+
+- `result.status` — documented in the RPC spec; present on all responses.
+- `result.ledger` — documented in the RPC spec; present on SUCCESS; used for
+  the first ledger. `parseTransactionInfo` copies it from `raw.ledger` without
+  modification.
+- `result.resultXdr` — used only in the FAILED error message for diagnostics;
+  present on FAILED responses.
+- `result.returnValue` — does not exist on the raw result. The SDK builds it
+  from `resultMetaXdr`. All harness code that read it was removed.
+- `result.resultMetaXdr` — not read by the harness. The SDK's metadata parse
+  throws on current test-network responses; the harness deliberately avoids it.
+  The `garbage resultMetaXdr` test in `pollTransaction` confirms the harness
+  passes through the field without touching it.
+- `result.diagnosticEventsXdr` — not read by the harness directly; auth and
+  error extraction use the SDK simulation result, not the transaction result.
+
+`decodeReturnValue` was the only helper that read `returnValue`. It is removed.
+No other helpers assumed a field not present on the raw result.
+
+### Task 3 — Docs corrections
+
+- `docs/testnet.md`: "How to run" now uses the correct build command
+  (`STELLAR_CLI_VERSION=30.0.0 cargo build --target wasm32v1-none --release
+  --locked -p soroban-access-demo`) and notes that a plain `cargo build` fails.
+  Added pitfalls 11 (raw `getTransaction` has no `returnValue`; derive locally
+  and verify by simulation) and 12 (`HARNESS_DEBUG_RPC=1` switch). Status line
+  updated with a dated note about the first attempt.
+
+- `HARNESS_DEBUG_RPC=1` switch added to `run.mjs`: prints the sorted list of
+  top-level keys of every raw `getTransaction` result (keys only, never XDR).
+
+### Date corrections
+
+Two earlier entries carry incorrect years in their headings:
+- `"2025-11-30 — Part 1: ..."` — the real commit date (from `git log`) is
+  2026-11-30 (commit 47c68c5).
+- `"2026-11-30 — Part 1c: ..."` — heading is correct.
+- `"2025-07-16 — Part 2: ..."` — the real commit date is 2026-12-01
+  (commit 91a0c2e). The heading year is wrong.
+Per the changelog rule, those entries are not edited.
+
+### Counts
+
+- Rust tests: 83 (unchanged; no contract-source changes).
+- Node offline tests: 60 total (46 before + 14 new in
+  `derive-contract-id.test.mjs`), all passing.
+- `git diff main -- access-control/src contracts/demo/src` is empty.

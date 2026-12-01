@@ -15,7 +15,7 @@
  * exits with code 0 (all pass) or 1 (any failure).
  */
 
-import { createWriteStream, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import process from 'node:process';
@@ -28,7 +28,6 @@ import {
   TransactionBuilder,
   xdr,
   scValToNative,
-  nativeToScVal,
   rpc as SorobanRpc,
   authorizeEntry,
 } from '@stellar/stellar-sdk';
@@ -54,7 +53,8 @@ import {
   rpcCall,
   getLedgerEntries,
   getEvents,
-  decodeReturnValue,
+  deriveContractId,
+  rawResultKeys,
   SCREEN_MAX,
   SUMMARY_MAX,
 } from './lib.mjs';
@@ -66,6 +66,12 @@ import {
 const NETWORK_PASSPHRASE = Networks.TESTNET;
 const RPC_URL = 'https://soroban-testnet.stellar.org';
 const DEBUG_SIM = process.env.HARNESS_DEBUG_SIM === '1';
+const DEBUG_RPC = process.env.HARNESS_DEBUG_RPC === '1';
+
+function debugRpcKeys(label, rawResult) {
+  if (!DEBUG_RPC) return;
+  log(`  [DEBUG-RPC] ${label}: keys = [${rawResultKeys(rawResult).join(', ')}]`);
+}
 
 // ---------------------------------------------------------------------------
 // Logging — write to both stdout and last-run.txt
@@ -167,7 +173,7 @@ async function preflight() {
     const required = [
       'rpcGetTransaction', 'pollTransaction', 'getSimAuth', 'withSimAuth',
       'extractContractErrorCodes', 'judgeRejection', 'buildDeployOperation',
-      'fundAccount', 'callWithAuth',
+      'fundAccount', 'callWithAuth', 'deriveContractId', 'rawResultKeys',
     ];
     const missing = required.filter((n) => typeof lib[n] !== 'function');
     if (missing.length === 0) {
@@ -371,11 +377,42 @@ async function uploadWasm(server, wasmBytes, deployerKp) {
 // Deploy contract
 // ---------------------------------------------------------------------------
 
+/**
+ * Derive, deploy and verify a contract.
+ *
+ * The contract ID is derived locally (see `deriveContractId` in lib.mjs) with
+ * the same `deployerAddress` and `salt` that go into the deploy operation,
+ * because the raw `getTransaction` result has no `returnValue` field (the
+ * SDK builds one only by decoding `resultMetaXdr`, whose parser throws on
+ * current test-network metadata).
+ *
+ * The `ledger` field on the raw SUCCESS result — the ledger sequence in
+ * which the transaction landed — is used as the first ledger. This field is
+ * documented on the raw getTransaction result (it is what the SDK's
+ * `parseTransactionInfo` copies into `info.ledger` straight from
+ * `raw.ledger`), so it does not depend on the broken metadata parsing.
+ *
+ * After a successful deploy, the derived ID is verified by a read-only
+ * simulation of `owner()`. Only a verified ID is returned.
+ */
 async function deployContract(server, wasmBytes, deployerKp, ownerKp) {
   const wasmHash = sha256(wasmBytes);
   const salt = randomBytes(32);
   const deployerAddress = deployerKp.publicKey();
   const ownerAddress = ownerKp.publicKey();
+
+  // Derive the contract ID before submitting, so it is known even if
+  // anything after the deploy fails.
+  const derivedContractId = deriveContractId({
+    networkPassphrase: NETWORK_PASSPHRASE,
+    deployerAddress,
+    salt,
+  });
+  const saltHex = salt.toString('hex');
+
+  // Print the salt before submitting, so the deploy is identifiable even if
+  // submission or polling fails.
+  log(`  Salt (hex): ${saltHex}`);
 
   const sourceAcc = await server.getAccount(deployerAddress);
   const op = buildDeployOperation(wasmHash, salt, deployerAddress, ownerAddress);
@@ -422,19 +459,43 @@ async function deployContract(server, wasmBytes, deployerKp, ownerKp) {
   if (send.status === 'ERROR') throw new Error(`Deploy send error: ${JSON.stringify(send)}`);
 
   const pollResult = await pollTransaction(RPC_URL, send.hash);
+  debugRpcKeys('getTransaction(deploy)', pollResult);
   log(`  Deploy tx: ${txUrl(send.hash)}`);
 
-  // Derive the contract ID from the return value or extract from result XDR.
-  // The return value of a create-contract is the contract address as ScAddress.
-  const rv = pollResult.returnValue;
-  if (!rv) throw new Error('Deploy returned no value — cannot determine contract ID');
-  const retScVal = xdr.ScVal.fromXDR(rv, 'base64');
-  if (retScVal.switch().name !== 'scvAddress') {
-    throw new Error(`Deploy return was ${retScVal.switch().name}, expected scvAddress`);
-  }
-  const contractId = Address.fromScAddress(retScVal.address()).toString();
+  // The raw result has `ledger` but no `returnValue`; use `ledger` for the
+  // first ledger. See the shape note in lib.mjs.
+  const firstLedger = pollResult.ledger ?? null;
 
-  return { contractId, deployHash: send.hash, firstLedger: pollResult.ledger };
+  // Verify the derived contract ID against the network before it is used
+  // anywhere: simulate a read-only `owner()` call on the derived address and
+  // require it to return the owner's address.
+  let ownerRead;
+  try {
+    ownerRead = await readCall(server, derivedContractId, 'owner', [], deployerAddress);
+  } catch (err) {
+    throw new Error(
+      `Derived contract ID could not be verified.\n` +
+      `Derived contract ID: ${derivedContractId}\n` +
+      `Deploy transaction:  ${send.hash}\n` +
+      `Explorer:            ${txUrl(send.hash)}\n` +
+      `Salt (hex):          ${saltHex}\n` +
+      `Simulation error:    ${err.message}`,
+    );
+  }
+  if (ownerRead !== ownerAddress) {
+    throw new Error(
+      `Derived contract ID failed verification.\n` +
+      `Derived contract ID: ${derivedContractId}\n` +
+      `Deploy transaction:  ${send.hash}\n` +
+      `Explorer:            ${txUrl(send.hash)}\n` +
+      `Salt (hex):          ${saltHex}\n` +
+      `owner() simulation returned ${JSON.stringify(ownerRead)}, ` +
+      `expected ${ownerAddress}. The deploy may have failed silently or the ` +
+      `derivation is wrong — do not use this ID.`,
+    );
+  }
+
+  return { contractId: derivedContractId, deployHash: send.hash, firstLedger, saltHex };
 }
 
 // ---------------------------------------------------------------------------
@@ -507,15 +568,26 @@ async function main() {
 
   // Deploy contract.
   logSection('Contract deploy');
-  const { contractId, deployHash, firstLedger } = await deployContract(
-    server,
-    wasmBytes,
-    deployerKp,
-    ownerKp,
-  );
+  let contractId, deployHash, firstLedger, saltHex;
+  try {
+    ({ contractId, deployHash, firstLedger, saltHex } = await deployContract(
+      server,
+      wasmBytes,
+      deployerKp,
+      ownerKp,
+    ));
+  } catch (deployErr) {
+    // deployContract's error messages already carry the derived ID, the
+    // deploy transaction hash, the salt, and the simulation error. The
+    // deploy tx link and salt were logged before submission.
+    log(`\n✖ Deploy failed: ${deployErr.message}`);
+    await flushLog();
+    process.exit(1);
+  }
   log(`  Contract ID: ${contractId}`);
   log(`  Explorer:    ${contractUrl(contractId)}`);
   log(`  First ledger: ${firstLedger ?? '(unknown)'}`);
+  log(`  Salt (hex):   ${saltHex}`);;
 
   // ---------------------------------------------------------------------------
   // Checks

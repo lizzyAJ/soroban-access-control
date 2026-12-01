@@ -2,6 +2,11 @@
 
 **Status: not yet run on the network.**
 
+2026-12-05 — the first real attempt stopped at the deploy: the harness read a
+`returnValue` field that the raw `getTransaction` result does not carry, so no
+contract ID could be determined. Fixed in the same part by deriving the ID
+locally (see pitfall 11 below); the network run has not been repeated yet.
+
 ---
 
 ## What the script proves
@@ -37,11 +42,13 @@ What the live run does not prove:
 **Step 1 — build the WASM:**
 
 ```
-cargo build --release --target wasm32v1-none
+STELLAR_CLI_VERSION=30.0.0 cargo build --target wasm32v1-none --release --locked -p soroban-access-demo
 ```
 
 This places `soroban_access_demo.wasm` under
 `target/wasm32v1-none/release/`.
+
+A plain `cargo build` fails: `soroban-sdk requires stellar-cli v30.0.0+`.
 
 **Step 2 — install harness dependencies:**
 
@@ -168,3 +175,33 @@ if all attempts fail.
 The script prints the new contract ID, WASM hash, and transaction hashes. No
 contract IDs are written into source files; each run deploys a new contract
 and prints only that run's ID.
+
+### 11 — Raw `getTransaction` has no `returnValue`; derive the contract ID locally
+
+The raw JSON-RPC `getTransaction` SUCCESS result contains `status`, `ledger`,
+`envelopeXdr`, `resultXdr`, `resultMetaXdr`, and a few metadata fields. It has
+**no `returnValue` field**. The SDK's `parseTransactionInfo` builds one by
+decoding `resultMetaXdr` via `meta.v3().sorobanMeta().returnValue()`, but that
+decode throws on current test-network metadata. Never read `pollResult.returnValue`.
+
+The contract ID is instead derived locally with `deriveContractId` using the
+same `deployerAddress` and `salt` that go into the deploy operation:
+
+```
+networkId        = SHA-256(networkPassphrase)
+contractIdPreimage = fromAddress { address: deployerScAddress, salt }
+preimage         = HashIdPreimage::envelopeTypeContractId { networkId, contractIdPreimage }
+contractId       = SHA-256(preimage.toXDR())
+contractAddress  = StrKey.encodeContract(contractId)
+```
+
+After the deploy transaction succeeds, the derived ID is immediately verified
+by a read-only simulation of `owner()`. If that simulation fails or returns the
+wrong address, the script stops with a fatal message that includes the derived
+ID, the deploy transaction hash, and the simulation error.
+
+### 12 — Debug switch for raw RPC key inspection
+
+Set `HARNESS_DEBUG_RPC=1` to print the top-level keys of every raw
+`getTransaction` result (keys only, never the XDR). Useful when the network
+returns an unexpected response shape.

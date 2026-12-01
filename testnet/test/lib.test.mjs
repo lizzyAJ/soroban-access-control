@@ -83,7 +83,7 @@ function simWithEvents(base64Events, errorStr) {
 
 describe('rpcGetTransaction', () => {
   test('returns result on success', async () => {
-    const fakeResult = { status: 'SUCCESS', returnValue: 'AAAAAQ==' };
+    const fakeResult = { status: 'SUCCESS', ledger: 123456 };
     const fakeFetch = async () => ({
       json: async () => ({ jsonrpc: '2.0', id: 1, result: fakeResult }),
     });
@@ -125,7 +125,7 @@ describe('pollTransaction', () => {
       json: async () => ({
         jsonrpc: '2.0',
         id: 1,
-        result: { status: sequence[Math.min(call++, sequence.length - 1)], returnValue: 'AAAAAQ==' },
+        result: { status: sequence[Math.min(call++, sequence.length - 1)], ledger: 100 },
       }),
     });
     const result = await pollTransaction('http://fake', 'hash1', {
@@ -194,7 +194,7 @@ describe('pollTransaction', () => {
         result: {
           status: call++ === 0 ? 'PENDING' : 'SUCCESS',
           resultMetaXdr: 'not-valid-base64!!!',
-          returnValue: 'AAAAAQ==',
+          ledger: 100,
         },
       }),
     });
