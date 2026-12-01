@@ -8,6 +8,7 @@ Statuses:
 - **test-backed** — a named test verifies the claim.
 - **code-only** — the claim is backed by code but no dedicated test name.
 - **not yet run** — the claim is about live-network behaviour; no test-network run has been recorded yet.
+- **live (testnet)** — a completed testnet run backs the claim; see [docs/testnet-run.md](testnet-run.md).
 
 ---
 
@@ -92,16 +93,16 @@ Statuses:
 
 ## testnet/run.mjs checks (C1–C11)
 
-| # | Claim | Code location | Test name | Status |
+| # | Claim | Code location | Test name / Evidence | Status |
 |---|-------|--------------|-----------|--------|
-| 65 | C1: `owner()` returns the owner set at deploy time; second `__constructor` call rejected | `testnet/run.mjs` check C1 | — | not yet run |
-| 66 | C2: Owner grants `operator` to A on-chain; `has_role` true; `role_member_count` = 1 | `testnet/run.mjs` check C2 | — | not yet run |
-| 67 | C3: Operator A calls `set_value(42)` on-chain; `get_value()` returns 42 | `testnet/run.mjs` check C3 | — | not yet run |
-| 68 | C4: Outsider's `set_value` rejected in simulation with MissingRole (code 4) | `testnet/run.mjs` check C4 | — | not yet run |
-| 69 | C5: Outsider's `grant_role` rejected in simulation with Unauthorised (code 3) | `testnet/run.mjs` check C5 | — | not yet run |
-| 70 | C6: Full pause cycle; double pause rejected with AlreadyPaused | `testnet/run.mjs` check C6 | — | not yet run |
-| 71 | C7: Role admin delegation; after admin role moved, C's grant rejected with Unauthorised | `testnet/run.mjs` check C7 | — | not yet run |
-| 72 | C8: Revoke D; A renounces; noop revoke leaves count unchanged | `testnet/run.mjs` check C8 | — | not yet run |
-| 73 | C9: Expected events present in getEvents; noop revoke emits no event | `testnet/run.mjs` check C9 | — | not yet run |
-| 74 | C10: Full ownership transfer; expired transfer rejected with TransferExpired; zero duration with InvalidDuration | `testnet/run.mjs` check C10 | — | not yet run |
-| 75 | C11: Instance TTL read before/after bump_instance; bump_role non-member rejected with RoleNotFound | `testnet/run.mjs` check C11 | — | not yet run |
+| 65 | C1: `owner()` returns the owner set at deploy time; second `__constructor` call rejected | `testnet/run.mjs` check C1 | C1 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 66 | C2: Owner grants `operator` to A on-chain; `has_role` true; `role_member_count` = 1 | `testnet/run.mjs` check C2 | C2 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 67 | C3: Operator A calls `set_value(42)` on-chain; `get_value()` returns 42 | `testnet/run.mjs` check C3 | C3 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 68 | C4: Outsider's `set_value` rejected in simulation with MissingRole (code 4) | `testnet/run.mjs` check C4 | C4 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 69 | C5: Outsider's `grant_role` rejected in simulation with Unauthorised (code 3) | `testnet/run.mjs` check C5 | C5 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 70 | C6: Full pause cycle; double pause rejected with AlreadyPaused | `testnet/run.mjs` check C6 | C6 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 71 | C7: Role admin delegation; after admin role moved, C's grant rejected with Unauthorised | `testnet/run.mjs` check C7 | C7 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 72 | C8: Revoke D; A renounces; noop revoke leaves count unchanged | `testnet/run.mjs` check C8 | C8 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 73 | C9: Expected events present in getEvents; noop revoke emits no event | `testnet/run.mjs` check C9 | C9 passed (20 events, all counts matched) — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 74 | C10: Full ownership transfer; expired transfer rejected with TransferExpired; zero duration with InvalidDuration | `testnet/run.mjs` check C10 | C10 passed — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
+| 75 | C11: Instance TTL and role-member TTL read before/after bump_instance and bump_role; bump_role non-member rejected with RoleNotFound | `testnet/run.mjs` check C11 | C11 passed; TTL extension not observable (entries already above threshold — 120,922 and 120,924 ledgers remaining vs 100,800 threshold); extension proven by unit tests only — see [docs/testnet-run.md](testnet-run.md) | live (testnet) |
