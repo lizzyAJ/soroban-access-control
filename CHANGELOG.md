@@ -411,3 +411,47 @@ New test names added in this part:
 - `test_bump_role_extends_all_associated_keys`
 - `test_grant_then_revoke_count_ttl_extended`
 - `test_bump_instance_extends_ttl`
+
+## 2025-07-16 — Part 2: test-network harness
+
+Added `testnet/` with a deployable harness for the Stellar test network.
+
+### Why
+
+The library had unit tests but had never run on a real network. These additions
+give a repeatable script that an owner can run to prove on-chain behaviour, and
+offline tests that CI can verify without a network connection.
+
+### What changed
+
+- `testnet/package.json` — ES module package pinned to `@stellar/stellar-sdk`
+  exactly 13.3.0.
+- `testnet/package-lock.json` — committed lockfile; use `npm ci`.
+- `testnet/lib.mjs` — pure helpers: `rpcGetTransaction` (raw JSON-RPC, avoids
+  the SDK's broken result parser), `pollTransaction`, `getSimAuth`,
+  `withSimAuth`, `extractContractErrorCodes`, `judgeRejection`,
+  `buildDeployOperation`, `callWithAuth`, `waitForLedger`, `fundAccount`,
+  truncation, SHA-256, WASM loading, and explorer URL builders.
+- `testnet/test/lib.test.mjs` — 45 offline unit tests covering every helper
+  with injected fakes; no network, no real keys.
+- `testnet/test/no-contract-ids.test.mjs` — scans docs, README, CHANGELOG,
+  ROADMAP, SECURITY, and testnet/ for contract-ID-shaped strings and fails if
+  any are committed.
+- `testnet/run.mjs` — full test-network harness: preflight (`--preflight`),
+  account creation and Friendbot funding, WASM upload, contract deploy with
+  constructor, and checks C1–C11 covering ownership, roles, pause, role admin,
+  revoke/renounce, events, ownership transfer with expiry, and TTL management.
+- `.github/workflows/ci.yml` — `harness-offline` job: builds the WASM,
+  installs testnet deps with `npm ci`, runs all offline tests, and runs
+  `--preflight` on Node 20.
+- `docs/testnet.md` — what the script proves and does not prove, how to run
+  it, check descriptions, and known pitfalls for this SDK version.
+- `docs/claims-audit.md` — added rows 65–75 for checks C1–C11 (all `not yet
+  run`).
+- `README.md` — one sentence added to "Status and limits" linking
+  `docs/testnet.md`.
+- `.gitignore` — added `testnet/last-run.txt`.
+
+### Not changed
+
+- `access-control/src/` and `contracts/demo/src/` — zero modifications.
