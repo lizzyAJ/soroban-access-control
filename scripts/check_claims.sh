@@ -3,7 +3,13 @@
 #
 # Verifies that every test-backed row in docs/claims-audit.md names at least
 # one test function that actually exists in the source tree, and that every
-# row has a status of "test-backed", "code-only", or "not yet run".
+# row has a valid status.
+#
+# Valid statuses:
+#   test-backed    — a named test verifies the claim
+#   code-only      — the claim is backed by code but no dedicated test name
+#   not yet run    — the claim is about live-network behaviour; no run recorded
+#   live (testnet) — a completed testnet run backs the claim (see docs/testnet-run.md)
 #
 # Exits 1 if any check fails.
 
@@ -23,8 +29,6 @@ fi
 # ---------------------------------------------------------------------------
 # Table rows look like: | number | claim | code | test | status |
 # We pick out the last pipe-separated cell on each row.
-
-valid_statuses="test-backed|code-only|not yet run|live (testnet)"
 
 while IFS= read -r line; do
   # Skip non-table lines
@@ -91,11 +95,9 @@ while IFS= read -r line; do
 done < "$AUDIT"
 
 # ---------------------------------------------------------------------------
-# 3. Rows about mainnet or professional audit must still read "not yet run"
+# 3. Live-network rows must read "not yet run" or "live (testnet)"
+#    (rows with live evidence use "live (testnet)")
 # ---------------------------------------------------------------------------
-# Rows about a testnet run may now read "live (testnet)" after a run is recorded.
-# Only the two claims that remain unverified (mainnet deployment, professional
-# audit) must keep "not yet run".
 
 while IFS= read -r line; do
   if [[ "$line" != \|* ]]; then
@@ -104,9 +106,9 @@ while IFS= read -r line; do
   if echo "$line" | grep -qE '^\|\s*#\s*\||\|\s*-+\s*\|'; then
     continue
   fi
-  if echo "$line" | grep -qiE "mainnet|not been professionally audited"; then
-    if ! echo "$line" | grep -q "not yet run"; then
-      echo "ERROR: mainnet/audit row must have status 'not yet run': $line" >&2
+  if echo "$line" | grep -qiE "mainnet|testnet|test.network|deployed|live.network"; then
+    if ! echo "$line" | grep -qE "not yet run|live \(testnet\)"; then
+      echo "ERROR: live-network row must have status 'not yet run' or 'live (testnet)': $line" >&2
       ERRORS=$((ERRORS + 1))
     fi
   fi

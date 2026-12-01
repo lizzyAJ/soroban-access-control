@@ -2,7 +2,7 @@
 
 A small Rust library for Soroban smart contracts that adds three things almost every contract needs: **roles**, an **emergency pause**, and **safe two-step ownership transfer**. It also includes a demo contract that shows how to use it.
 
-> **Status: early and unaudited.** Not deployed on mainnet. A test-network run is recorded — all 11 harness checks passed; see [docs/testnet-run.md](docs/testnet-run.md). See also [Status and limits](#status-and-limits).
+> **Status: early and unaudited.** Not deployed on mainnet. A testnet harness run passed all 11 checks; see [docs/testnet-run.md](docs/testnet-run.md) and [Status and limits](#status-and-limits).
 
 ---
 
@@ -97,7 +97,8 @@ Soroban tests have a shortcut, `mock_all_auths`, that approves every signature. 
 ## Status and limits
 
 - **Not audited.** Treat it as a starting point and review it before using it with real funds.
-- **Not deployed on mainnet.** A test-network run is recorded — all 11 harness checks (C1–C11) passed on a freshly deployed demo contract; see [docs/testnet-run.md](docs/testnet-run.md) for the full output and transaction links. The harness is in `testnet/`; see [docs/testnet.md](docs/testnet.md) for what it checks and how to run it.
+- **Testnet evidence.** A live harness run on Stellar testnet passed all 11 checks against a freshly deployed demo contract. Contract explorer: [CAEQODXPSMCFM4K63XU4UZZZOYK2E3A2SMBAJO3AHHMLT4WJG3JGKDM6](https://stellar.expert/explorer/testnet/contract/CAEQODXPSMCFM4K63XU4UZZZOYK2E3A2SMBAJO3AHHMLT4WJG3JGKDM6). Full record with transaction links: [docs/testnet-run.md](docs/testnet-run.md). Limits: the TTL extension was not observable in this run (entries already above threshold); this was a single run on testnet only; the library is unaudited and has not been run on mainnet.
+- **Not deployed on mainnet.** A test-network harness is in `testnet/`; see [docs/testnet.md](docs/testnet.md) for what it checks and how to run it.
 - **Roles can expire from storage if nobody touches them.** Role entries live in persistent storage. Anyone can call `bump_role` to extend an existing role's lifetime; `bump_role` now also extends the per-role count and admin-role entries. Operators of a contract should do this for long-lived roles.
 - **Instance storage also expires.** The owner address, pause flag, and pending-transfer state all live in instance storage. Call `bump_instance` periodically to keep them alive.
 - **No on-chain member list.** The library keeps a count per role, not a list of members. To list members, read the events or use an indexer.
