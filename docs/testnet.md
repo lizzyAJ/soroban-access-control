@@ -107,7 +107,7 @@ rejection check. Does not change pass/fail results.
 | C8 | Owner revokes D on-chain (count decreases); A renounces on-chain; `has_role` and counts match. Revoking a non-member succeeds without changing the count. |
 | C9 | Raw JSON-RPC `getEvents` for the contract ID, paginating until the cursor is exhausted, confirms that the count of events for every documented topic (`ac_role_g`, `ac_role_r`, `ac_renoun`, `ac_adm_s`, `ac_paused`, `ac_unpaus`, `ac_own_s`, `ac_own_a`, `ac_own_c`, `value_set`) exactly matches the number of on-chain calls that actually changed state. The noop revoke in C8 appears as 0 `ac_role_r` events from that transaction (the total count matches the one real revoke only). **C9 runs last**, after C10 and C11, so all events of the run exist when this check queries the network. |
 | C10 | Owner starts a transfer to a new owner; accepting from the wrong account is rejected with `Unauthorised`; new owner accepts; `owner()` returns the new owner; old owner's `pause` and `transfer_ownership` are rejected with `Unauthorised`; new owner can pause and unpause. A transfer with very short validity is started, the script waits for expiry on the ledger sequence, and the accept is rejected with `TransferExpired`. A duration of 0 is rejected with `InvalidDuration`. |
-| C11 | `liveUntilLedgerSeq` of the contract instance entry is read before and after `bump_instance`. If the remaining life was below the library's threshold, an increase is asserted; if already above it, the script reports the honest message: "extension not observable this run — entry already had N ledgers of life left; extension is proven by unit tests, not by this run". `bump_role` is called on a live role member (pauserB), and `has_role` is confirmed true afterwards; `liveUntilLedgerSeq` is printed before and after. `bump_role` on a non-member is rejected with `RoleNotFound`. **What this check does not prove:** that `bump_instance` or `bump_role` actually extended the TTL if the entry was already above the library's threshold (~7 days). That is proven by unit tests that read the real TTL values. |
+| C11 | `liveUntilLedgerSeq` of the contract instance entry is read before and after `bump_instance`. If the remaining life was below the library's threshold, an increase is asserted; if already above it, the script reports the honest message: "extension not observable this run: remaining life X is above threshold Y; unit tests cover the extension". `bump_role` is called on a live role member (pauserB), and `has_role` is confirmed true afterwards; `liveUntilLedgerSeq` is printed before and after; if the key cannot be found the check fails with a clear message. If the entry is already above the threshold, the log says explicitly: "extension not observable this run: remaining life X is above threshold Y; unit tests cover the extension" — not that the bump extended the TTL. `bump_role` on a non-member is rejected with `RoleNotFound`. **What this check does not prove:** that `bump_instance` or `bump_role` actually extended the TTL if the entry was already above the library's threshold (~7 days). That is proven by unit tests that read the real TTL values. |
 
 ---
 
@@ -224,3 +224,34 @@ which always returns a plain string.
 If C9 runs before C10, the ownership transfer events (`ac_own_s`, `ac_own_a`)
 have not been produced yet. C9 now runs last, after C10 and C11, so all events
 of a full run are present when it queries the network.
+
+### 15 — `getEvents` pagination: `startLedger` on the first request only
+
+The raw JSON-RPC `getEvents` method rejects a request that sets both
+`startLedger` and a cursor inside `pagination`, with the error:
+`"ledger ranges and cursor cannot both be set"`. The correct pattern is:
+
+- **First request:** `{ startLedger, filters: [...], pagination: { limit } }` — no cursor.
+- **Follow-up requests:** `{ filters: [...], pagination: { cursor, limit } }` — no `startLedger`, no top-level `limit`.
+
+The cursor from each result's `cursor` field drives the next request. Pagination
+stops when the page has no events, fewer events than the page size, or the result
+carries no cursor.
+
+### 16 — Ledger key encoding: `#[contracttype]` enum is a Vec, not a Map
+
+A Soroban `#[contracttype]` tuple-enum variant encodes as an
+`ScVal::Vec([Symbol(variant_name), ...fields])`, not as a map. For example,
+`AcKey::RoleMember(role, account)` becomes:
+
+```
+ScVal::Vec([Symbol("RoleMember"), Symbol(role), Address(account)])
+```
+
+The snapshot files under `contracts/demo/test_snapshots/` confirm this:
+`"key": {"vec": [{"symbol": "RoleMember"}, {"symbol": "..."}, {"address": "..."}]}`.
+
+A map-based key will never match and `getLedgerEntries` will return an empty
+entries array (the entry appears to be "not found"). Use `roleMemberLedgerKey`
+from `lib.mjs` to build the correct key. The entry lives in `persistent`
+storage; use `ContractDataDurability.persistent()` in the ledger key.

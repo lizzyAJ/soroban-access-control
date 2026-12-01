@@ -693,3 +693,138 @@ Added `testnet/test/event-topics.test.mjs` (19 tests):
 - Rust tests: 83 (unchanged; no contract-source changes).
 - Node offline tests: 79 (60 before + 19 new in `event-topics.test.mjs`).
 - `git diff main -- access-control/src contracts/demo/src` is empty.
+
+---
+
+## 2026-12-01 — Note: Part 2b and Part 2c heading dates were wrong
+
+The Part 2b entry carries the heading `2026-12-05` and the Part 2c entry
+carries `2026-12-06`. Both are typos in the heading text. The real merge dates,
+taken from `git log --format='%ad' --date=short` on the respective merge
+commits, are:
+
+- Part 2b (Merge pull request #5, commit 5cce1b6): **2026-12-01**
+- Part 2c (Merge pull request #6, commit 519b855): **2026-12-01**
+
+Both parts were merged on 2026-12-01. The error was a typo in the heading and
+affected nothing else — the content of both entries is correct.
+
+---
+
+## 2026-12-01 — Part 2d: fix event pagination (C9) and role-entry ledger key (C11)
+
+### Why
+
+A third real test-network run showed 10 of 11 checks passing. Two harness
+problems remained:
+
+1. **C9** failed with `{"code":-32602,"message":"ledger ranges and cursor
+   cannot both be set"}`. The `fetchAllContractEvents` helper sent `startLedger`
+   on every page and put `limit` at the top level. The RPC only accepts
+   `startLedger` on the first request; follow-up requests must use only
+   `pagination: { cursor, limit }`.
+
+2. **C11** printed "(key not found)" for the pauser's `RoleMember` entry
+   because the ledger key was built as an `ScVal::Map`. The real encoding for
+   a `#[contracttype]` tuple-enum variant is `ScVal::Vec([Symbol(variant),
+   ...fields])`. The snapshot files under `contracts/demo/test_snapshots/`
+   already showed this.
+
+Neither problem was in the contract.
+
+### Task 1 — Event pagination fix (`testnet/lib.mjs`)
+
+Rewrote the request-building loop in `fetchAllContractEvents`:
+
+- First request: `{ startLedger, filters: [...], pagination: { limit } }` — no cursor.
+- Follow-up requests: `{ filters: [...], pagination: { cursor, limit } }` — no `startLedger`, no top-level `limit`.
+
+Pagination stops when the page is empty, shorter than `pageSize`, or carries
+no cursor. The page-bound error message and `EVENTS_MAX_PAGES` constant are
+unchanged.
+
+### Task 2 — Role-entry ledger key (`testnet/lib.mjs`, `testnet/run.mjs`)
+
+Added `roleMemberLedgerKey(contractId, role, accountAddress)` to `lib.mjs`.
+It returns a `base64` XDR `LedgerKey.contractData` with:
+
+- key: `ScVal::Vec([Symbol("RoleMember"), Symbol(role), Address(account)])`
+- durability: persistent
+
+The shape is confirmed by the snapshot files (`"vec": [{"symbol": "RoleMember"}, ...]`,
+`"durability": "persistent"`).
+
+Replaced the inline map-based key in C11 of `run.mjs` with the helper.
+
+The C11 logic now fails (instead of silently passing) if `liveUntilLedgerSeq`
+is unreadable for the pauser's entry before the bump. The log and
+`docs/testnet.md` carry the explicit, labelled message when the entry is
+already above the threshold:
+
+> "extension not observable this run: remaining life X is above threshold Y;
+>  unit tests cover the extension"
+
+This is not presented as evidence that the bump extends the TTL; only the
+sandboxed unit tests prove that.
+
+`roleMemberLedgerKey` is added to the preflight required-helpers list.
+
+No `RoleCount` or `RoleAdminOf` helpers were added; the harness does not
+read those entries.
+
+### Task 3 — Tests (`testnet/test/lib.test.mjs`)
+
+Added 16 tests across two new describe blocks:
+
+**`fetchAllContractEvents — pagination` (6 tests)**
+
+All use a fake `fetchFn` that records every request body; no network.
+
+- 3 pages (2+2+1 events at pageSize 2): all 5 events returned, `pages=3`.
+- Request 1 has `startLedger` and `pagination.limit`, no `pagination.cursor`.
+- Requests 2 and 3 have `pagination.cursor` equal to the cursor from the
+  previous page, no `startLedger`, no top-level `limit`.
+- Single short page stops after one request.
+- Page bound throws when the fake keeps returning full pages with cursors.
+- Empty first page stops immediately.
+
+**`roleMemberLedgerKey` (4 tests)**
+
+- Returns a base64 string.
+- XDR decodes to a `contractData` key whose inner `ScVal` is a Vec of three
+  items: `Symbol("RoleMember")`, `Symbol(role)`, `Address`.
+- Durability is persistent.
+- Snapshot test: searches `contracts/demo/test_snapshots/test/` for any file
+  containing `"RoleMember"` (by folder scan, not by hardcoded name) and
+  asserts that the key shape is a vec with `Symbol("RoleMember")` first and
+  durability `"persistent"`.
+
+Fake contract IDs in tests are built via `StrKey.encodeContract(...)` to
+avoid hardcoded strings that the `no-contract-ids` guard would flag.
+
+### Task 4 — Changelog date correction (append only)
+
+Appended a note (see the entry immediately above this one) stating that the
+Part 2b heading dated 2026-12-05 and the Part 2c heading dated 2026-12-06
+were typos. The correct dates are both 2026-12-01 (from `git log`). The
+earlier entries were not edited.
+
+### Task 5 — Docs (`docs/testnet.md`)
+
+Added two pitfall entries (15 and 16):
+
+- 15: `getEvents` pagination — `startLedger` on the first request only; later
+  requests use only `pagination: { cursor, limit }`.
+- 16: Ledger key encoding — a `#[contracttype]` enum key is a `ScVal::Vec`,
+  not a map; persistent entries need persistent durability.
+
+Updated the C11 row in the checks table to reflect the new fail-on-missing-key
+behaviour and the explicit "extension not observable" label.
+
+No live pass counts, results, or contract IDs were written into any doc.
+
+### Counts
+
+- Rust tests: 83 (unchanged; no contract-source changes).
+- Node offline tests: 89 (79 before + 10 new).
+- `git diff main -- access-control/src contracts/demo/src` is empty.
