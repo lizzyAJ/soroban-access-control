@@ -32,7 +32,7 @@ Statuses:
 | 14 | `bump_role` extends TTL for an existing member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_member_ttl_increases` | test-backed |
 | 15 | `bump_role` does not create a role for a non-member | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_on_non_member_does_not_create` | test-backed |
 | 16 | Not deployed on mainnet | — | — | not yet run |
-| 17 | No test-network run recorded yet | — | — | not yet run |
+| 17 | A test-network run is recorded: all 11 harness checks passed on a freshly deployed demo contract; evidence in `docs/testnet-run.md` | `docs/testnet-run.md` | — | live (testnet) |
 | 18 | No on-chain member list; only count is stored | `access-control/src/roles.rs`, `AcKey` enum | code-only | code-only |
 | 19 | Error codes are stable | `access-control/src/errors.rs` | code-only | code-only |
 | 20 | `valid_for_ledgers` must be at least 1 | `access-control/src/ownership.rs` | `test_zero_duration_rejected` | test-backed |
