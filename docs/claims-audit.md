@@ -7,7 +7,7 @@ or test lives, and a status.
 Statuses:
 - **test-backed** — a named test verifies the claim.
 - **code-only** — the claim is backed by code but no dedicated test name.
-- **not yet run** — the claim is about live-network behaviour; no test-network run has been recorded yet.
+- **not yet run** — the claim is about live-network behaviour that no test has checked (for example mainnet deployment, or a professional audit).
 - **live (testnet)** — a completed testnet run backs the claim; see [docs/testnet-run.md](testnet-run.md).
 
 ---

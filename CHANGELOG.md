@@ -903,3 +903,51 @@ contracts/demo/src` is empty.
 
 - Rust tests: 83 (unchanged).
 - Node offline tests: 96 (89 before + 7 new in `no-contract-ids.test.mjs`).
+
+---
+
+## 2026-12-01 — Part 3c: three leftover stale lines
+
+### Why
+
+Three small inconsistencies remained after Part 3b:
+
+1. `docs/claims-audit.md` line 10 still said "no test-network run has been
+   recorded yet" inside the definition of `not yet run`. That phrase is now
+   false since the run is recorded.
+
+2. `ROADMAP.md` "Next" item 1 said "Docs updated with live evidence — done".
+   A finished item does not belong under "Next"; it was already described
+   under "Today".
+
+3. `docs/testnet.md` logged the first two run attempts with dates 2026-12-05
+   and 2026-12-06. Both are later than the real work date (2026-12-01, per
+   the CHANGELOG correction note added in Part 2d). The docs file carried the
+   original typos without correction.
+
+### What changed
+
+- **`docs/claims-audit.md` line 10**: "not yet run" definition reworded.
+  Old: "the claim is about live-network behaviour; no test-network run has
+  been recorded yet."
+  New: "the claim is about live-network behaviour that no test has checked
+  (for example mainnet deployment, or a professional audit)."
+
+- **`ROADMAP.md` "Next"**: item 1 ("Docs updated with live evidence — done")
+  removed. Item 2 renumbered to item 1. "Next" now contains one item only.
+
+- **`docs/testnet.md`**: both attempt dates corrected from 2026-12-05 /
+  2026-12-06 to 2026-12-01. CHANGELOG headings were not touched (append-only;
+  the correction note already exists there).
+
+### What was not changed
+
+- `access-control/src/` and `contracts/demo/src/` — untouched.
+- CHANGELOG headings — append-only; the existing correction note covers them.
+- All other docs — no further out-of-range dates found outside CHANGELOG.
+
+### Counts
+
+- Rust tests: 83 (unchanged).
+- Node offline tests: 96 (unchanged).
+- `git diff main -- access-control/src contracts/demo/src` is empty.
