@@ -15,7 +15,7 @@
  * exits with code 0 (all pass) or 1 (any failure).
  */
 
-import { createWriteStream, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import process from 'node:process';
@@ -28,7 +28,6 @@ import {
   TransactionBuilder,
   xdr,
   scValToNative,
-  nativeToScVal,
   rpc as SorobanRpc,
   authorizeEntry,
 } from '@stellar/stellar-sdk';
@@ -578,13 +577,10 @@ async function main() {
       ownerKp,
     ));
   } catch (deployErr) {
-    // Always print the deploy link and salt even on failure, so the
-    // transaction is never unidentifiable.
+    // deployContract's error messages already carry the derived ID, the
+    // deploy transaction hash, the salt, and the simulation error. The
+    // deploy tx link and salt were logged before submission.
     log(`\n✖ Deploy failed: ${deployErr.message}`);
-    if (deployErr.message) {
-      // Extra info is already in the message (tx hash, salt) for the
-      // verification error path; for other errors, we may not have them.
-    }
     await flushLog();
     process.exit(1);
   }
