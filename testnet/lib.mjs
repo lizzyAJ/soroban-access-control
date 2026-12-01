@@ -13,16 +13,13 @@ import { dirname, join, resolve } from 'node:path';
 
 import {
   xdr,
-  scValToNative,
-  nativeToScVal,
-  Networks,
   Operation,
   TransactionBuilder,
   Keypair,
   Address,
+  StrKey,
   authorizeEntry,
   rpc as SorobanRpc,
-  hash as sdkHash,
 } from '@stellar/stellar-sdk';
 
 // ---------------------------------------------------------------------------
@@ -362,6 +359,64 @@ export function judgeRejection(sim, expectedCodes) {
 }
 
 // ---------------------------------------------------------------------------
+// Contract ID derivation — no network, pure
+// ---------------------------------------------------------------------------
+
+/**
+ * Derive the contract ID that the Soroban host will assign to a
+ * `createCustomContract` / `createCustomContractV2` deploy.
+ *
+ * The host computes:
+ *   preimage = HashIdPreimage::envelopeTypeContractId {
+ *     networkId   = SHA-256(networkPassphrase),
+ *     contractIdPreimage = ContractIdPreimage::fromAddress {
+ *       address = deployer's ScAddress,
+ *       salt    = 32-byte random salt,
+ *     },
+ *   }
+ *   contractId = SHA-256(preimage.toXDR())
+ *   contractAddress = StrKey.encodeContract(contractId)
+ *
+ * References:
+ *   - Soroban host source: `soroban-env-host/src/host/metered_ops.rs`
+ *     `create_contract_internal`, which calls `get_contract_id_preimage`.
+ *   - XDR types: `HashIdPreimageContractId`, `ContractIdPreimage`,
+ *     `ContractIdPreimageFromAddress` (from `@stellar/stellar-base`).
+ *
+ * @param {object} opts
+ * @param {string} opts.networkPassphrase   - e.g. Networks.TESTNET
+ * @param {string} opts.deployerAddress     - G… Stellar address of deploying account
+ * @param {Buffer|Uint8Array} opts.salt     - 32-byte salt used in the deploy operation
+ * @returns {string} 56-character contract address starting with "C"
+ */
+export function deriveContractId({ networkPassphrase, deployerAddress, salt }) {
+  // networkId = SHA-256(networkPassphrase bytes)
+  const networkId = createHash('sha256').update(networkPassphrase).digest();
+
+  // Build ContractIdPreimage of kind "from address"
+  const contractIdPreimage = xdr.ContractIdPreimage.contractIdPreimageFromAddress(
+    new xdr.ContractIdPreimageFromAddress({
+      address: new Address(deployerAddress).toScAddress(),
+      salt: Buffer.from(salt),
+    }),
+  );
+
+  // Wrap in HashIdPreimageContractId and select the envelopeTypeContractId arm
+  const hashIdPreimage = xdr.HashIdPreimage.envelopeTypeContractId(
+    new xdr.HashIdPreimageContractId({
+      networkId,
+      contractIdPreimage,
+    }),
+  );
+
+  // contractId = SHA-256(XDR bytes of the full preimage)
+  const contractIdBytes = createHash('sha256').update(hashIdPreimage.toXDR()).digest();
+
+  // Encode as Stellar contract address (C…, 56 characters)
+  return StrKey.encodeContract(contractIdBytes);
+}
+
+// ---------------------------------------------------------------------------
 // SHA-256 helpers
 // ---------------------------------------------------------------------------
 
@@ -695,25 +750,35 @@ export async function getEvents(rpcUrl, params, fetchFn = fetch) {
 }
 
 // ---------------------------------------------------------------------------
-// Decode return value from raw poll result
+// Raw getTransaction shape note
 // ---------------------------------------------------------------------------
 
 /**
- * Decode the `returnValue` from a raw `getTransaction` SUCCESS result.
- * Returns native JS value via `scValToNative`, or `undefined` if absent.
+ * The raw JSON-RPC `getTransaction` SUCCESS result contains only:
+ *   status, latestLedger, latestLedgerCloseTime, oldestLedger,
+ *   oldestLedgerCloseTime, applicationOrder, feeBump, envelopeXdr,
+ *   resultXdr, resultMetaXdr, ledger, createdAt
+ * (see the Stellar RPC method documentation for getTransaction).
+ * There is NO `returnValue` field on the raw result: the SDK's
+ * `parseTransactionInfo` builds one by decoding `resultMetaXdr` and reading
+ * `meta.v3().sorobanMeta().returnValue()`, and that decode is what throws on
+ * current test-network metadata. Never read `returnValue` off a raw result.
  *
- * @param {object} rawResult - raw result from pollTransaction
- * @returns {*}
+ * The `ledger` field IS present on the raw result (the ledger sequence in
+ * which the transaction was included) and is safe to use.
  */
-export function decodeReturnValue(rawResult) {
-  const rv = rawResult?.returnValue;
-  if (rv == null) return undefined;
-  try {
-    const scval = xdr.ScVal.fromXDR(rv, 'base64');
-    return scValToNative(scval);
-  } catch {
-    return undefined;
-  }
+
+/**
+ * Return the sorted list of top-level keys of a raw result object.
+ * Used by the `HARNESS_DEBUG_RPC=1` switch to reveal the actual shape of a
+ * raw RPC response. Keys only — never the XDR payloads.
+ *
+ * @param {object} rawResult
+ * @returns {string[]}
+ */
+export function rawResultKeys(rawResult) {
+  if (rawResult == null || typeof rawResult !== 'object') return [];
+  return Object.keys(rawResult).sort();
 }
 
 // ---------------------------------------------------------------------------
