@@ -10,12 +10,12 @@ This page says what exists today, what is planned next, and what this project de
 - Events are only emitted when state actually changes (grant/revoke/renounce no-ops emit nothing).
 - Unit tests, including tests that check authorisation is really enforced, and continuous integration that runs formatting, linting, tests and the WASM build.
 - Design notes, a security note and a claims audit that links each claim in the docs to the test that backs it.
+- A recorded testnet run: all 11 checks passed against a freshly deployed demo contract on Stellar testnet. Transaction links and results in [docs/testnet-run.md](docs/testnet-run.md).
 
 ## Next
 
-1. **A recorded test-network run.** Deploy the demo contract to the Stellar test network on a contract created for this project only, run a scripted set of checks (granting and revoking roles, pausing, ownership transfer, and rejected calls), and record the real output and transaction links in the docs.
-2. **Docs updated with that evidence**, including what the run did not cover.
-3. **Fixes for anything the run or a review finds.**
+1. **Docs updated with live evidence** — done; see `docs/testnet-run.md` and the updated `docs/claims-audit.md`.
+2. **Fixes for anything the run or a review finds.**
 
 ## Under consideration (not started)
 
