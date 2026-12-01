@@ -14,8 +14,7 @@ This page says what exists today, what is planned next, and what this project de
 
 ## Next
 
-1. **Docs updated with live evidence** — done; see `docs/testnet-run.md` and the updated `docs/claims-audit.md`.
-2. **Fixes for anything the run or a review finds.**
+1. **Fixes for anything the run or a review finds.**
 
 ## Under consideration (not started)
 

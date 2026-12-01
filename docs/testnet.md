@@ -2,9 +2,9 @@
 
 **Status: a complete run is recorded in [`docs/testnet-run.md`](testnet-run.md); all 11 checks passed.**
 
-2026-12-05 — the first real attempt stopped at the deploy (Part 2b fixed that).
+2026-12-01 — the first real attempt stopped at the deploy (Part 2b fixed that).
 
-2026-12-06 — the second attempt deployed successfully, verified the contract ID,
+2026-12-01 — the second attempt deployed successfully, verified the contract ID,
 and passed C1–C8, C10, and C11. C9 (events) failed because of two harness bugs:
 (1) `scVal.sym()` returns a `Buffer` after XDR decode, so string comparisons
 were always false, and (2) C9 ran before C10, so ownership events did not
