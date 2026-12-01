@@ -1,0 +1,16 @@
+{
+  "name": "soroban-access-control-testnet",
+  "version": "1.0.0",
+  "description": "Test-network harness for soroban-access-control",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.mjs",
+    "preflight": "node run.mjs --preflight"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "13.3.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

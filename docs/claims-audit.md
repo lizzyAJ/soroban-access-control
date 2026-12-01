@@ -89,3 +89,19 @@ Statuses:
 | 62 | `set_role_admin` extends the `RoleAdminOf` entry TTL | `access-control/src/roles.rs` `set_role_admin()` | `test_set_role_admin_extends_ttl` | test-backed |
 | 63 | In SDK 30 test environment, expired entries are auto-restored, not permanently lost | `access-control/src/roles.rs`; SDK migration docs | `test_expired_entry_is_auto_restored_not_lost` | test-backed |
 | 64 | Calling `bump_role` before expiry keeps TTL at `ROLE_TTL_EXTEND_TO`, not at auto-restore floor | `access-control/src/roles.rs` `bump_role()` | `test_bump_role_before_expiry_keeps_full_ttl` | test-backed |
+
+## testnet/run.mjs checks (C1–C11)
+
+| # | Claim | Code location | Test name | Status |
+|---|-------|--------------|-----------|--------|
+| 65 | C1: `owner()` returns the owner set at deploy time; second `__constructor` call rejected | `testnet/run.mjs` check C1 | — | not yet run |
+| 66 | C2: Owner grants `operator` to A on-chain; `has_role` true; `role_member_count` = 1 | `testnet/run.mjs` check C2 | — | not yet run |
+| 67 | C3: Operator A calls `set_value(42)` on-chain; `get_value()` returns 42 | `testnet/run.mjs` check C3 | — | not yet run |
+| 68 | C4: Outsider's `set_value` rejected in simulation with MissingRole (code 4) | `testnet/run.mjs` check C4 | — | not yet run |
+| 69 | C5: Outsider's `grant_role` rejected in simulation with Unauthorised (code 3) | `testnet/run.mjs` check C5 | — | not yet run |
+| 70 | C6: Full pause cycle; double pause rejected with AlreadyPaused | `testnet/run.mjs` check C6 | — | not yet run |
+| 71 | C7: Role admin delegation; after admin role moved, C's grant rejected with Unauthorised | `testnet/run.mjs` check C7 | — | not yet run |
+| 72 | C8: Revoke D; A renounces; noop revoke leaves count unchanged | `testnet/run.mjs` check C8 | — | not yet run |
+| 73 | C9: Expected events present in getEvents; noop revoke emits no event | `testnet/run.mjs` check C9 | — | not yet run |
+| 74 | C10: Full ownership transfer; expired transfer rejected with TransferExpired; zero duration with InvalidDuration | `testnet/run.mjs` check C10 | — | not yet run |
+| 75 | C11: Instance TTL read before/after bump_instance; bump_role non-member rejected with RoleNotFound | `testnet/run.mjs` check C11 | — | not yet run |

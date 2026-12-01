@@ -1,8 +1,11 @@
 # Rust build output
 /target/
 
-# Node.js (not used but common in adjacent tooling)
+# Node.js
 node_modules/
+
+# Testnet harness run log (written by run.mjs; not committed)
+testnet/last-run.txt
 
 # Editor files
 .vscode/

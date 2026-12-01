@@ -1,0 +1,1081 @@
+#!/usr/bin/env node
+/**
+ * run.mjs — test-network harness for soroban-access-control.
+ *
+ * Usage:
+ *   node run.mjs --preflight     Check environment only; no network calls.
+ *   node run.mjs                 Full run against Stellar testnet.
+ *
+ * Environment:
+ *   HARNESS_DEBUG_SIM=1          Print raw error strings and base64 diagnostic
+ *                                events for every rejection check (off by default;
+ *                                never changes pass/fail).
+ *
+ * On completion the script writes a full log to last-run.txt (git-ignored) and
+ * exits with code 0 (all pass) or 1 (any failure).
+ */
+
+import { createWriteStream, existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import process from 'node:process';
+
+import {
+  Keypair,
+  Address,
+  Networks,
+  Operation,
+  TransactionBuilder,
+  xdr,
+  scValToNative,
+  nativeToScVal,
+  rpc as SorobanRpc,
+  authorizeEntry,
+} from '@stellar/stellar-sdk';
+
+import {
+  rpcGetTransaction,
+  pollTransaction,
+  getSimAuth,
+  withSimAuth,
+  extractContractErrorCodes,
+  judgeRejection,
+  errorCodeName,
+  buildDeployOperation,
+  fundAccount,
+  truncate,
+  waitForLedger,
+  sha256,
+  loadWasm,
+  demoWasmPath,
+  DEMO_WASM_FILENAME,
+  txUrl,
+  contractUrl,
+  rpcCall,
+  getLedgerEntries,
+  getEvents,
+  decodeReturnValue,
+  SCREEN_MAX,
+  SUMMARY_MAX,
+} from './lib.mjs';
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+const NETWORK_PASSPHRASE = Networks.TESTNET;
+const RPC_URL = 'https://soroban-testnet.stellar.org';
+const DEBUG_SIM = process.env.HARNESS_DEBUG_SIM === '1';
+
+// ---------------------------------------------------------------------------
+// Logging — write to both stdout and last-run.txt
+// ---------------------------------------------------------------------------
+
+const logLines = [];
+
+function log(...args) {
+  const line = args.join(' ');
+  logLines.push(line);
+  console.log(line);
+}
+
+function logSection(title) {
+  const bar = '─'.repeat(60);
+  log('');
+  log(bar);
+  log(`  ${title}`);
+  log(bar);
+}
+
+async function flushLog() {
+  try {
+    await writeFile('last-run.txt', logLines.join('\n') + '\n');
+  } catch {
+    // Non-fatal — the console output is the primary record.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Check result tracking
+// ---------------------------------------------------------------------------
+
+const checks = [];
+let lastFailedStep = null; // tracks the most recent failed step name
+
+function recordCheck(id, label, pass, message, detail = '') {
+  checks.push({ id, label, pass, message, detail });
+  const icon = pass ? '✔' : '✖';
+  log(`${icon} ${id}: ${label}`);
+  if (!pass || message) {
+    log(`  ${truncate(message, SCREEN_MAX)}`);
+  }
+  if (!pass) lastFailedStep = id;
+}
+
+function skipCheck(id, label, reason) {
+  checks.push({ id, label, pass: null, message: `SKIPPED: ${reason}` });
+  log(`○ ${id}: ${label} — SKIPPED (${reason})`);
+}
+
+// ---------------------------------------------------------------------------
+// Preflight
+// ---------------------------------------------------------------------------
+
+async function preflight() {
+  logSection('Preflight checks');
+  let ok = true;
+
+  // Node version ≥ 20
+  const nodeMajor = Number(process.version.slice(1).split('.')[0]);
+  if (nodeMajor >= 20) {
+    log(`✔ Node ${process.version} (≥20)`);
+  } else {
+    log(`✖ Node ${process.version} — requires ≥20`);
+    ok = false;
+  }
+
+  // SDK version exactly 13.3.0
+  try {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const pkg = require('./node_modules/@stellar/stellar-sdk/package.json');
+    const ver = pkg.version;
+    if (ver === '13.3.0') {
+      log(`✔ @stellar/stellar-sdk version 13.3.0`);
+    } else {
+      log(`✖ @stellar/stellar-sdk version is ${ver}, expected 13.3.0`);
+      ok = false;
+    }
+  } catch (err) {
+    log(`✖ Could not read SDK version: ${err.message}`);
+    ok = false;
+  }
+
+  // WASM file exists
+  const wasmPath = demoWasmPath();
+  if (existsSync(wasmPath)) {
+    log(`✔ WASM file found: ${DEMO_WASM_FILENAME}`);
+  } else {
+    log(`✖ WASM file not found at: ${wasmPath}`);
+    log(`  Build it with: cargo build --release --target wasm32v1-none`);
+    ok = false;
+  }
+
+  // Helpers import
+  try {
+    const lib = await import('./lib.mjs');
+    const required = [
+      'rpcGetTransaction', 'pollTransaction', 'getSimAuth', 'withSimAuth',
+      'extractContractErrorCodes', 'judgeRejection', 'buildDeployOperation',
+      'fundAccount', 'callWithAuth',
+    ];
+    const missing = required.filter((n) => typeof lib[n] !== 'function');
+    if (missing.length === 0) {
+      log(`✔ All required helpers importable from lib.mjs`);
+    } else {
+      log(`✖ Missing helpers: ${missing.join(', ')}`);
+      ok = false;
+    }
+  } catch (err) {
+    log(`✖ Failed to import lib.mjs: ${err.message}`);
+    ok = false;
+  }
+
+  log('');
+  log(ok ? '✔ Preflight passed.' : '✖ Preflight FAILED — fix the above before running the full harness.');
+  return ok;
+}
+
+// ---------------------------------------------------------------------------
+// SDK version check at import time
+// ---------------------------------------------------------------------------
+
+async function checkSdkVersion() {
+  try {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const pkg = require('./node_modules/@stellar/stellar-sdk/package.json');
+    if (pkg.version !== '13.3.0') {
+      throw new Error(`Expected @stellar/stellar-sdk@13.3.0, found ${pkg.version}`);
+    }
+  } catch (err) {
+    throw new Error(`SDK version check failed: ${err.message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for contract calls
+// ---------------------------------------------------------------------------
+
+/** Create a SorobanRpc.Server instance. */
+function makeServer() {
+  return new SorobanRpc.Server(RPC_URL, { allowHttp: false });
+}
+
+/**
+ * Simulate a read-only call and return the decoded return value.
+ * Uses `scValToNative` on the raw return value.
+ */
+async function readCall(server, contractId, method, args, callerAddress) {
+  const callerScAddr = new Address(callerAddress).toScAddress();
+  const func = xdr.HostFunction.hostFunctionTypeInvokeContract(
+    new xdr.InvokeContractArgs({
+      contractAddress: new Address(contractId).toScAddress(),
+      functionName: method,
+      args: args,
+    }),
+  );
+  const op = Operation.invokeHostFunction({ func, auth: [] });
+
+  const dummyAccount = {
+    accountId: () => callerAddress,
+    sequenceNumber: () => '0',
+    incrementSequenceNumber: () => {},
+  };
+  const tx = new TransactionBuilder(dummyAccount, {
+    fee: '100',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(op)
+    .setTimeout(300)
+    .build();
+
+  const sim = await server.simulateTransaction(tx);
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new Error(`readCall ${method} simulation error: ${sim.error}`);
+  }
+  const retval = sim.result?.retval;
+  if (retval == null) return undefined;
+  return scValToNative(retval);
+}
+
+/**
+ * Simulate a state-changing call and return the rejection details.
+ * Used for checking that a call is correctly rejected.
+ */
+async function simCall(server, contractId, method, args, callerAddress) {
+  const func = xdr.HostFunction.hostFunctionTypeInvokeContract(
+    new xdr.InvokeContractArgs({
+      contractAddress: new Address(contractId).toScAddress(),
+      functionName: method,
+      args: args,
+    }),
+  );
+  const op = Operation.invokeHostFunction({ func, auth: [] });
+  const dummyAccount = {
+    accountId: () => callerAddress,
+    sequenceNumber: () => '0',
+    incrementSequenceNumber: () => {},
+  };
+  const tx = new TransactionBuilder(dummyAccount, {
+    fee: '100',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(op)
+    .setTimeout(300)
+    .build();
+
+  return server.simulateTransaction(tx);
+}
+
+/**
+ * Build an invokeContract operation for the demo.
+ */
+function invokeOp(contractId, method, args) {
+  return Operation.invokeHostFunction({
+    func: xdr.HostFunction.hostFunctionTypeInvokeContract(
+      new xdr.InvokeContractArgs({
+        contractAddress: new Address(contractId).toScAddress(),
+        functionName: method,
+        args,
+      }),
+    ),
+    auth: [],
+  });
+}
+
+/**
+ * Run a state-changing call with auth, print hash and explorer link, return hash.
+ */
+async function onChainCall(server, contractId, method, args, sourceKp, callerKp) {
+  const sourceAcc = await server.getAccount(sourceKp.publicKey());
+  const { createRequire } = await import('node:module');
+  const { callWithAuth } = await import('./lib.mjs');
+  const { hash, result } = await callWithAuth({
+    server,
+    rpcUrl: RPC_URL,
+    networkPassphrase: NETWORK_PASSPHRASE,
+    sourceAccount: sourceAcc,
+    sourceKeypair: sourceKp,
+    callerKeypair: callerKp,
+    operation: invokeOp(contractId, method, args),
+  });
+  log(`  tx: ${txUrl(hash)}`);
+  return { hash, result };
+}
+
+// ---------------------------------------------------------------------------
+// ScVal builders
+// ---------------------------------------------------------------------------
+
+function symVal(s) { return xdr.ScVal.scvSymbol(s); }
+function addrVal(a) { return new Address(a).toScVal(); }
+function u32Val(n) { return xdr.ScVal.scvU32(n); }
+
+// ---------------------------------------------------------------------------
+// Debug print for rejections
+// ---------------------------------------------------------------------------
+
+function debugRejection(label, sim) {
+  if (!DEBUG_SIM) return;
+  log(`  [DEBUG:${label}] error: ${sim?.error ?? '(none)'}`);
+  if (sim?.events?.length) {
+    for (const [i, ev] of sim.events.entries()) {
+      try {
+        log(`  [DEBUG:${label}] event[${i}]: ${ev.toXDR('base64')}`);
+      } catch { /* skip */ }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Upload WASM
+// ---------------------------------------------------------------------------
+
+async function uploadWasm(server, wasmBytes, deployerKp) {
+  const sourceAcc = await server.getAccount(deployerKp.publicKey());
+  const op = Operation.uploadContractWasm({ wasm: wasmBytes });
+  const baseTx = new TransactionBuilder(sourceAcc, {
+    fee: '1000000',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(op)
+    .setTimeout(300)
+    .build();
+
+  const sim = await server.simulateTransaction(baseTx);
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new Error(`WASM upload simulation error: ${sim.error}`);
+  }
+
+  const assembled = SorobanRpc.assembleTransaction(baseTx, sim).build();
+  assembled.sign(deployerKp);
+  const send = await server.sendTransaction(assembled);
+  if (send.status === 'ERROR') throw new Error(`WASM upload send error: ${JSON.stringify(send)}`);
+  const result = await pollTransaction(RPC_URL, send.hash);
+  log(`  WASM upload tx: ${txUrl(send.hash)}`);
+  return send.hash;
+}
+
+// ---------------------------------------------------------------------------
+// Deploy contract
+// ---------------------------------------------------------------------------
+
+async function deployContract(server, wasmBytes, deployerKp, ownerKp) {
+  const wasmHash = sha256(wasmBytes);
+  const salt = randomBytes(32);
+  const deployerAddress = deployerKp.publicKey();
+  const ownerAddress = ownerKp.publicKey();
+
+  const sourceAcc = await server.getAccount(deployerAddress);
+  const op = buildDeployOperation(wasmHash, salt, deployerAddress, ownerAddress);
+
+  const baseTx = new TransactionBuilder(sourceAcc, {
+    fee: '1000000',
+    networkPassphrase: NETWORK_PASSPHRASE,
+  })
+    .addOperation(op)
+    .setTimeout(300)
+    .build();
+
+  // Simulate to get auth entries.
+  const sim = await server.simulateTransaction(baseTx);
+  if (SorobanRpc.Api.isSimulationError(sim)) {
+    throw new Error(`Deploy simulation error: ${sim.error}`);
+  }
+
+  // The constructor calls owner.require_auth(). The auth entry may be for
+  // the owner (a different account from the deployer). Sign it.
+  const rawAuth = getSimAuth(sim);
+  const latestLedger = await server.getLatestLedger();
+  const validUntil = latestLedger.sequence + 100;
+
+  let simForAssemble = sim;
+  if (rawAuth.length > 0) {
+    const signedEntries = await Promise.all(
+      rawAuth.map((entry) =>
+        authorizeEntry(entry, ownerKp, validUntil, NETWORK_PASSPHRASE),
+      ),
+    );
+    simForAssemble = withSimAuth(sim, signedEntries);
+  }
+
+  const assembled = SorobanRpc.assembleTransaction(baseTx, simForAssemble).build();
+  // The deployer (source account) signs the transaction envelope.
+  assembled.sign(deployerKp);
+  // If the deployer is not the owner, the owner must also sign (for the auth entry).
+  if (deployerKp.publicKey() !== ownerKp.publicKey()) {
+    assembled.sign(ownerKp);
+  }
+
+  const send = await server.sendTransaction(assembled);
+  if (send.status === 'ERROR') throw new Error(`Deploy send error: ${JSON.stringify(send)}`);
+
+  const pollResult = await pollTransaction(RPC_URL, send.hash);
+  log(`  Deploy tx: ${txUrl(send.hash)}`);
+
+  // Derive the contract ID from the return value or extract from result XDR.
+  // The return value of a create-contract is the contract address as ScAddress.
+  const rv = pollResult.returnValue;
+  if (!rv) throw new Error('Deploy returned no value — cannot determine contract ID');
+  const retScVal = xdr.ScVal.fromXDR(rv, 'base64');
+  if (retScVal.switch().name !== 'scvAddress') {
+    throw new Error(`Deploy return was ${retScVal.switch().name}, expected scvAddress`);
+  }
+  const contractId = Address.fromScAddress(retScVal.address()).toString();
+
+  return { contractId, deployHash: send.hash, firstLedger: pollResult.ledger };
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const args = process.argv.slice(2);
+  const isPreflightOnly = args.includes('--preflight');
+
+  logSection('soroban-access-control testnet harness');
+
+  if (isPreflightOnly) {
+    const ok = await preflight();
+    await flushLog();
+    process.exit(ok ? 0 : 1);
+  }
+
+  // Always run preflight first.
+  const preOk = await preflight();
+  if (!preOk) {
+    log('\n✖ Preflight failed — aborting.');
+    await flushLog();
+    process.exit(1);
+  }
+
+  // Check SDK version.
+  await checkSdkVersion();
+
+  // Load WASM.
+  const wasmPath = demoWasmPath();
+  const { wasmBytes, hashHex, sizeBytes } = loadWasm(wasmPath);
+  logSection('WASM info');
+  log(`  File:    ${DEMO_WASM_FILENAME}`);
+  log(`  SHA-256: ${hashHex}`);
+  log(`  Size:    ${sizeBytes} bytes`);
+
+  // Create funded accounts.
+  logSection('Funding accounts');
+  const ownerKp = Keypair.random();
+  const operatorAKp = Keypair.random(); // operator A
+  const operatorDKp = Keypair.random(); // operator D (C7)
+  const pauserBKp = Keypair.random();   // pauser B
+  const adminCKp = Keypair.random();    // role admin C
+  const outsiderKp = Keypair.random();  // outsider
+  const newOwnerKp = Keypair.random();  // new owner (C10)
+  const deployerKp = ownerKp;           // deployer = owner (so deployer signs constructor auth)
+
+  const accounts = [
+    ['owner/deployer', ownerKp],
+    ['operatorA', operatorAKp],
+    ['operatorD', operatorDKp],
+    ['pauserB', pauserBKp],
+    ['adminC', adminCKp],
+    ['outsider', outsiderKp],
+    ['newOwner', newOwnerKp],
+  ];
+
+  for (const [name, kp] of accounts) {
+    log(`  Funding ${name} (${kp.publicKey()})…`);
+    await fundAccount(kp.publicKey());
+    log(`    ✔ funded`);
+  }
+
+  const server = makeServer();
+
+  // Upload WASM.
+  logSection('WASM upload');
+  await uploadWasm(server, wasmBytes, deployerKp);
+
+  // Deploy contract.
+  logSection('Contract deploy');
+  const { contractId, deployHash, firstLedger } = await deployContract(
+    server,
+    wasmBytes,
+    deployerKp,
+    ownerKp,
+  );
+  log(`  Contract ID: ${contractId}`);
+  log(`  Explorer:    ${contractUrl(contractId)}`);
+  log(`  First ledger: ${firstLedger ?? '(unknown)'}`);
+
+  // ---------------------------------------------------------------------------
+  // Checks
+  // ---------------------------------------------------------------------------
+  logSection('Checks');
+
+  // C1 — constructor
+  {
+    let pass = true;
+    let msg = '';
+    try {
+      const owner = await readCall(server, contractId, 'owner', [], ownerKp.publicKey());
+      if (owner === ownerKp.publicKey()) {
+        msg = `owner() = ${owner} ✔`;
+      } else {
+        pass = false;
+        msg = `owner() = ${owner}, expected ${ownerKp.publicKey()}`;
+      }
+    } catch (err) {
+      pass = false;
+      msg = `owner() threw: ${err.message}`;
+    }
+    // Second __constructor call: check it is rejected.
+    let constructorRejected = false;
+    try {
+      const sim = await simCall(server, contractId, '__constructor', [addrVal(outsiderKp.publicKey())], outsiderKp.publicKey());
+      constructorRejected = SorobanRpc.Api.isSimulationError(sim);
+      if (!constructorRejected) {
+        pass = false;
+        msg += '; second __constructor was NOT rejected';
+      }
+      debugRejection('C1-constructor2', sim);
+    } catch (err) {
+      // A throw from simulateTransaction also counts as rejection.
+      constructorRejected = true;
+    }
+    if (constructorRejected) msg += '; second __constructor rejected ✔';
+    recordCheck('C1', 'constructor', pass, msg);
+  }
+
+  // C2 — grant role
+  if (lastFailedStep !== 'C1') {
+    let pass = true;
+    let msg = '';
+    try {
+      await onChainCall(
+        server, contractId, 'grant_role',
+        [addrVal(ownerKp.publicKey()), symVal('operator'), addrVal(operatorAKp.publicKey())],
+        ownerKp, ownerKp,
+      );
+      const hasRole = await readCall(server, contractId, 'has_role',
+        [symVal('operator'), addrVal(operatorAKp.publicKey())], ownerKp.publicKey());
+      const count = await readCall(server, contractId, 'role_member_count',
+        [symVal('operator')], ownerKp.publicKey());
+      if (hasRole === true && count === 1) {
+        msg = `has_role=true, count=1 ✔`;
+      } else {
+        pass = false;
+        msg = `has_role=${hasRole}, count=${count}`;
+      }
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C2', 'grant role', pass, msg);
+  } else {
+    skipCheck('C2', 'grant role', 'C1 failed');
+  }
+
+  // C3 — protected call
+  const c3Dep = checks.find((c) => c.id === 'C2')?.pass;
+  if (c3Dep) {
+    let pass = true;
+    let msg = '';
+    try {
+      await onChainCall(
+        server, contractId, 'set_value',
+        [addrVal(operatorAKp.publicKey()), u32Val(42)],
+        operatorAKp, operatorAKp,
+      );
+      const val = await readCall(server, contractId, 'get_value', [], ownerKp.publicKey());
+      if (Number(val) === 42) {
+        msg = `get_value()=42 ✔`;
+      } else {
+        pass = false;
+        msg = `get_value()=${val}, expected 42`;
+      }
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C3', 'protected call by operator', pass, msg);
+  } else {
+    skipCheck('C3', 'protected call by operator', 'C2 failed or skipped');
+  }
+
+  // C4 — missing role
+  {
+    let pass = true;
+    let msg = '';
+    try {
+      const sim = await simCall(server, contractId, 'set_value',
+        [addrVal(outsiderKp.publicKey()), u32Val(99)], outsiderKp.publicKey());
+      debugRejection('C4', sim);
+      const verdict = judgeRejection(sim, 4); // MissingRole
+      if (verdict.pass) {
+        msg = `Outsider's set_value rejected with MissingRole ✔`;
+      } else {
+        pass = false;
+        msg = verdict.message;
+      }
+    } catch (err) {
+      pass = false;
+      msg = `unexpected throw: ${err.message}`;
+    }
+    recordCheck('C4', 'missing role rejection', pass, msg);
+  }
+
+  // C5 — not the owner
+  {
+    let pass = true;
+    let msg = '';
+    try {
+      const sim = await simCall(server, contractId, 'grant_role',
+        [addrVal(outsiderKp.publicKey()), symVal('operator'), addrVal(outsiderKp.publicKey())],
+        outsiderKp.publicKey());
+      debugRejection('C5', sim);
+      const verdict = judgeRejection(sim, 3); // Unauthorised
+      if (verdict.pass) {
+        msg = `Outsider's grant_role rejected with Unauthorised ✔`;
+      } else {
+        pass = false;
+        msg = verdict.message;
+      }
+    } catch (err) {
+      pass = false;
+      msg = `unexpected throw: ${err.message}`;
+    }
+    recordCheck('C5', 'unauthorised grant rejection', pass, msg);
+  }
+
+  // C6 — pause
+  const c6Dep = checks.find((c) => c.id === 'C2')?.pass && checks.find((c) => c.id === 'C3')?.pass;
+  if (c6Dep) {
+    let pass = true;
+    let msg = '';
+    try {
+      // Grant pauser to B.
+      await onChainCall(server, contractId, 'grant_role',
+        [addrVal(ownerKp.publicKey()), symVal('pauser'), addrVal(pauserBKp.publicKey())],
+        ownerKp, ownerKp);
+
+      // B pauses.
+      await onChainCall(server, contractId, 'pause',
+        [addrVal(pauserBKp.publicKey())], pauserBKp, pauserBKp);
+
+      const paused = await readCall(server, contractId, 'is_paused', [], ownerKp.publicKey());
+      if (paused !== true) { pass = false; msg += `is_paused=false after pause; `; }
+
+      // Operator set_value rejected with Paused.
+      const simPaused = await simCall(server, contractId, 'set_value',
+        [addrVal(operatorAKp.publicKey()), u32Val(0)], operatorAKp.publicKey());
+      debugRejection('C6-paused', simPaused);
+      const pausedVerdict = judgeRejection(simPaused, 5); // Paused
+      if (!pausedVerdict.pass) { pass = false; msg += `set_value not rejected with Paused: ${pausedVerdict.message}; `; }
+
+      // B's unpause rejected with Unauthorised.
+      const simUnpause = await simCall(server, contractId, 'unpause',
+        [addrVal(pauserBKp.publicKey())], pauserBKp.publicKey());
+      debugRejection('C6-unpause', simUnpause);
+      const unpauseVerdict = judgeRejection(simUnpause, 3); // Unauthorised
+      if (!unpauseVerdict.pass) { pass = false; msg += `pauser unpause not rejected with Unauthorised: ${unpauseVerdict.message}; `; }
+
+      // Owner unpauses.
+      await onChainCall(server, contractId, 'unpause',
+        [addrVal(ownerKp.publicKey())], ownerKp, ownerKp);
+
+      const unpaused = await readCall(server, contractId, 'is_paused', [], ownerKp.publicKey());
+      if (unpaused !== false) { pass = false; msg += `is_paused=true after unpause; `; }
+
+      // Operator can set_value again.
+      await onChainCall(server, contractId, 'set_value',
+        [addrVal(operatorAKp.publicKey()), u32Val(100)], operatorAKp, operatorAKp);
+
+      // Pausing twice rejected with AlreadyPaused.
+      await onChainCall(server, contractId, 'pause',
+        [addrVal(pauserBKp.publicKey())], pauserBKp, pauserBKp);
+      const simDouble = await simCall(server, contractId, 'pause',
+        [addrVal(pauserBKp.publicKey())], pauserBKp.publicKey());
+      debugRejection('C6-double', simDouble);
+      const doubleVerdict = judgeRejection(simDouble, 10); // AlreadyPaused
+      if (!doubleVerdict.pass) { pass = false; msg += `double pause not rejected with AlreadyPaused: ${doubleVerdict.message}; `; }
+
+      // Owner unpauses to restore state for later checks.
+      await onChainCall(server, contractId, 'unpause',
+        [addrVal(ownerKp.publicKey())], ownerKp, ownerKp);
+
+      if (pass) msg = 'pause/unpause cycle, AlreadyPaused ✔';
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C6', 'pause', pass, msg);
+  } else {
+    skipCheck('C6', 'pause', 'C2 or C3 failed or skipped');
+  }
+
+  // C7 — role admin
+  {
+    let pass = true;
+    let msg = '';
+    try {
+      // Owner sets operator's admin role to 'admin'.
+      await onChainCall(server, contractId, 'set_role_admin',
+        [addrVal(ownerKp.publicKey()), symVal('operator'), symVal('admin')],
+        ownerKp, ownerKp);
+
+      // Owner grants 'admin' to C.
+      await onChainCall(server, contractId, 'grant_role',
+        [addrVal(ownerKp.publicKey()), symVal('admin'), addrVal(adminCKp.publicKey())],
+        ownerKp, ownerKp);
+
+      // C grants 'operator' to D.
+      await onChainCall(server, contractId, 'grant_role',
+        [addrVal(adminCKp.publicKey()), symVal('operator'), addrVal(operatorDKp.publicKey())],
+        adminCKp, adminCKp);
+
+      // D can set_value.
+      await onChainCall(server, contractId, 'set_value',
+        [addrVal(operatorDKp.publicKey()), u32Val(200)], operatorDKp, operatorDKp);
+
+      // Owner moves admin role to 'pauser' (so 'admin' holders lose grant authority).
+      await onChainCall(server, contractId, 'set_role_admin',
+        [addrVal(ownerKp.publicKey()), symVal('operator'), symVal('pauser')],
+        ownerKp, ownerKp);
+
+      // C's next grant_role is rejected with Unauthorised.
+      const simC = await simCall(server, contractId, 'grant_role',
+        [addrVal(adminCKp.publicKey()), symVal('operator'), addrVal(outsiderKp.publicKey())],
+        adminCKp.publicKey());
+      debugRejection('C7-c-grant', simC);
+      const cVerdict = judgeRejection(simC, 3); // Unauthorised
+      if (!cVerdict.pass) { pass = false; msg += `C's grant not rejected with Unauthorised: ${cVerdict.message}; `; }
+
+      if (pass) msg = 'admin delegation, D can set_value, C loses authority ✔';
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C7', 'role admin', pass, msg);
+  }
+
+  // C8 — revoke and renounce
+  const c8Dep = checks.find((c) => c.id === 'C2')?.pass && checks.find((c) => c.id === 'C7')?.pass;
+  if (c8Dep) {
+    let pass = true;
+    let msg = '';
+    try {
+      // Count before.
+      const countBefore = await readCall(server, contractId, 'role_member_count',
+        [symVal('operator')], ownerKp.publicKey());
+
+      // Owner revokes D.
+      await onChainCall(server, contractId, 'revoke_role',
+        [addrVal(ownerKp.publicKey()), symVal('operator'), addrVal(operatorDKp.publicKey())],
+        ownerKp, ownerKp);
+
+      const dHasRole = await readCall(server, contractId, 'has_role',
+        [symVal('operator'), addrVal(operatorDKp.publicKey())], ownerKp.publicKey());
+      const countAfterRevoke = await readCall(server, contractId, 'role_member_count',
+        [symVal('operator')], ownerKp.publicKey());
+
+      if (dHasRole !== false) { pass = false; msg += `D still has operator after revoke; `; }
+      if (Number(countAfterRevoke) !== Number(countBefore) - 1) {
+        pass = false;
+        msg += `count after revoke: ${countAfterRevoke} (expected ${Number(countBefore)-1}); `;
+      }
+
+      // A renounces.
+      await onChainCall(server, contractId, 'renounce_role',
+        [addrVal(operatorAKp.publicKey()), symVal('operator')], operatorAKp, operatorAKp);
+
+      const aHasRole = await readCall(server, contractId, 'has_role',
+        [symVal('operator'), addrVal(operatorAKp.publicKey())], ownerKp.publicKey());
+      const countAfterRenounce = await readCall(server, contractId, 'role_member_count',
+        [symVal('operator')], ownerKp.publicKey());
+
+      if (aHasRole !== false) { pass = false; msg += `A still has operator after renounce; `; }
+
+      // Revoking D again (non-member) succeeds without changing count.
+      await onChainCall(server, contractId, 'revoke_role',
+        [addrVal(ownerKp.publicKey()), symVal('operator'), addrVal(operatorDKp.publicKey())],
+        ownerKp, ownerKp);
+
+      const countAfterNoopRevoke = await readCall(server, contractId, 'role_member_count',
+        [symVal('operator')], ownerKp.publicKey());
+      if (Number(countAfterNoopRevoke) !== Number(countAfterRenounce)) {
+        pass = false;
+        msg += `noop revoke changed count: ${countAfterRenounce} → ${countAfterNoopRevoke}; `;
+      }
+
+      if (pass) msg = `revoke D, renounce A, noop revoke leaves count unchanged ✔`;
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C8', 'revoke and renounce', pass, msg);
+  } else {
+    skipCheck('C8', 'revoke and renounce', 'C2 or C7 failed or skipped');
+  }
+
+  // C9 — events
+  if (firstLedger != null) {
+    let pass = true;
+    let msg = '';
+    try {
+      const evResult = await getEvents(RPC_URL, {
+        startLedger: firstLedger,
+        filters: [{ type: 'contract', contractIds: [contractId] }],
+        limit: 200,
+      });
+
+      const events = evResult?.events ?? [];
+      log(`  Fetched ${events.length} events from ledger ${firstLedger}`);
+
+      // Collect topic[0] symbols from all events.
+      const topicNames = events.map((ev) => {
+        try {
+          const topics = ev.topic ?? [];
+          if (topics.length === 0) return null;
+          const t0 = xdr.ScVal.fromXDR(topics[0], 'base64');
+          return t0.switch().name === 'scvSymbol' ? t0.sym() : null;
+        } catch { return null; }
+      }).filter(Boolean);
+
+      // Required event types from this run.
+      const required = {
+        'ac_role_g': 'role-granted',
+        'ac_paused': 'paused',
+        'ac_unpaus': 'unpaused',
+        'ac_own_s': 'ownership-transfer-started',
+      };
+
+      const missing = [];
+      for (const [name, label] of Object.entries(required)) {
+        if (!topicNames.includes(name)) missing.push(`${label} (${name})`);
+      }
+
+      if (missing.length > 0) {
+        pass = false;
+        msg = `Missing events: ${missing.join(', ')}`;
+      }
+
+      // Check that the noop revoke in C8 produced no ac_role_r event beyond
+      // the legitimate revoke of D. We count ac_role_r events.
+      const revokedCount = topicNames.filter((t) => t === 'ac_role_r').length;
+      // We expect exactly 1 revoke event (D was revoked once; noop revoke emits nothing).
+      if (revokedCount !== 1) {
+        pass = false;
+        msg += `; expected 1 role-revoked event, found ${revokedCount}`;
+      }
+
+      if (pass) msg = `All expected events present; noop revoke emitted no event ✔`;
+      log(`  Event topics seen: ${[...new Set(topicNames)].join(', ')}`);
+    } catch (err) {
+      pass = false;
+      msg = `getEvents failed: ${err.message}`;
+    }
+    recordCheck('C9', 'events', pass, msg);
+  } else {
+    skipCheck('C9', 'events', 'firstLedger unknown');
+  }
+
+  // C10 — ownership transfer
+  {
+    let pass = true;
+    let msg = '';
+    try {
+      // InvalidDuration: 0 is rejected.
+      const simZero = await simCall(server, contractId, 'transfer_ownership',
+        [addrVal(ownerKp.publicKey()), addrVal(newOwnerKp.publicKey()), u32Val(0)],
+        ownerKp.publicKey());
+      debugRejection('C10-zero', simZero);
+      const zeroVerdict = judgeRejection(simZero, 9); // InvalidDuration
+      if (!zeroVerdict.pass) { pass = false; msg += `zero duration not rejected: ${zeroVerdict.message}; `; }
+
+      // Start transfer with valid duration.
+      await onChainCall(server, contractId, 'transfer_ownership',
+        [addrVal(ownerKp.publicKey()), addrVal(newOwnerKp.publicKey()), u32Val(500)],
+        ownerKp, ownerKp);
+
+      // Wrong account accept rejected.
+      const simWrong = await simCall(server, contractId, 'accept_ownership',
+        [addrVal(outsiderKp.publicKey())], outsiderKp.publicKey());
+      debugRejection('C10-wrong', simWrong);
+      const wrongVerdict = judgeRejection(simWrong, 3); // Unauthorised
+      if (!wrongVerdict.pass) { pass = false; msg += `wrong accept not Unauthorised: ${wrongVerdict.message}; `; }
+
+      // New owner accepts.
+      await onChainCall(server, contractId, 'accept_ownership',
+        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp);
+
+      const newOwner = await readCall(server, contractId, 'owner', [], newOwnerKp.publicKey());
+      if (newOwner !== newOwnerKp.publicKey()) {
+        pass = false; msg += `owner()=${newOwner} after accept; `;
+      }
+
+      // Old owner's pause rejected.
+      const simOldPause = await simCall(server, contractId, 'pause',
+        [addrVal(ownerKp.publicKey())], ownerKp.publicKey());
+      debugRejection('C10-old-pause', simOldPause);
+      const oldPauseVerdict = judgeRejection(simOldPause, 3); // Unauthorised
+      if (!oldPauseVerdict.pass) { pass = false; msg += `old owner pause not Unauthorised; `; }
+
+      // Old owner's transfer rejected.
+      const simOldTransfer = await simCall(server, contractId, 'transfer_ownership',
+        [addrVal(ownerKp.publicKey()), addrVal(outsiderKp.publicKey()), u32Val(100)],
+        ownerKp.publicKey());
+      debugRejection('C10-old-transfer', simOldTransfer);
+      const oldTransferVerdict = judgeRejection(simOldTransfer, 3); // Unauthorised
+      if (!oldTransferVerdict.pass) { pass = false; msg += `old owner transfer not Unauthorised; `; }
+
+      // New owner can pause.
+      await onChainCall(server, contractId, 'pause',
+        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp);
+      await onChainCall(server, contractId, 'unpause',
+        [addrVal(newOwnerKp.publicKey())], newOwnerKp, newOwnerKp);
+
+      // Test expired transfer: start a transfer with very short validity (10 ledgers),
+      // wait for it to expire, then try to accept.
+      const latestLedger = await server.getLatestLedger();
+      const expiryLedger = latestLedger.sequence + 15; // expire soon
+
+      await onChainCall(server, contractId, 'transfer_ownership',
+        [addrVal(newOwnerKp.publicKey()), addrVal(outsiderKp.publicKey()), u32Val(10)],
+        newOwnerKp, newOwnerKp);
+
+      log(`  Waiting for transfer to expire (target ledger ≈ ${expiryLedger})…`);
+      await waitForLedger(expiryLedger, async () => {
+        const ll = await server.getLatestLedger();
+        return ll.sequence;
+      }, { pollIntervalMs: 5_000 });
+
+      const simExpired = await simCall(server, contractId, 'accept_ownership',
+        [addrVal(outsiderKp.publicKey())], outsiderKp.publicKey());
+      debugRejection('C10-expired', simExpired);
+      const expiredVerdict = judgeRejection(simExpired, 8); // TransferExpired
+      if (!expiredVerdict.pass) { pass = false; msg += `expired accept not TransferExpired: ${expiredVerdict.message}; `; }
+
+      if (pass) msg = 'full ownership cycle, old owner locked out, expired transfer rejected ✔';
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C10', 'ownership transfer', pass, msg);
+  }
+
+  // C11 — TTL
+  const c11Dep = checks.find((c) => c.id === 'C2')?.pass;
+  if (c11Dep) {
+    let pass = true;
+    let msg = '';
+    try {
+      // Build ledger key for the contract instance.
+      const instanceKey = xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: new Address(contractId).toScAddress(),
+          key: xdr.ScVal.scvLedgerKeyContractInstance(),
+          durability: xdr.ContractDataDurability.persistent(),
+        }),
+      ).toXDR('base64');
+
+      // Build ledger key for operatorA's role member entry.
+      // The key type is AcKey::RoleMember(role, account) — we need to know
+      // the exact XDR shape. Since we can't reconstruct it without the Rust
+      // enum, we'll read all ledger entries and find contract data entries.
+      // For the instance TTL, we use getLedgerEntries.
+      const entriesResult = await getLedgerEntries(RPC_URL, [instanceKey]);
+      const entries = entriesResult?.entries ?? [];
+
+      let instanceLiveUntilBefore = null;
+      if (entries.length > 0 && entries[0].liveUntilLedgerSeq != null) {
+        instanceLiveUntilBefore = entries[0].liveUntilLedgerSeq;
+        log(`  Instance liveUntilLedgerSeq before bump: ${instanceLiveUntilBefore}`);
+      } else {
+        pass = false;
+        msg += `Could not read instance TTL; `;
+      }
+
+      // Call bump_instance.
+      const curOwner = checks.find((c) => c.id === 'C10')?.pass ? newOwnerKp : ownerKp;
+      await onChainCall(server, contractId, 'bump_instance', [], curOwner, curOwner);
+
+      const entriesAfter = await getLedgerEntries(RPC_URL, [instanceKey]);
+      const instanceLiveUntilAfter = entriesAfter?.entries?.[0]?.liveUntilLedgerSeq ?? null;
+      log(`  Instance liveUntilLedgerSeq after bump: ${instanceLiveUntilAfter}`);
+
+      const INSTANCE_THRESHOLD = 100_800;
+      if (instanceLiveUntilBefore != null && instanceLiveUntilAfter != null) {
+        const latestLedger = await server.getLatestLedger();
+        const remainingBefore = instanceLiveUntilBefore - latestLedger.sequence;
+        if (remainingBefore < INSTANCE_THRESHOLD) {
+          if (instanceLiveUntilAfter > instanceLiveUntilBefore) {
+            msg += `instance TTL extended (${instanceLiveUntilBefore}→${instanceLiveUntilAfter}) ✔; `;
+          } else {
+            pass = false;
+            msg += `instance TTL not extended after bump (${instanceLiveUntilBefore}→${instanceLiveUntilAfter}); `;
+          }
+        } else {
+          msg += `instance already above threshold (${remainingBefore} ledgers remaining) — no extension needed; `;
+        }
+      }
+
+      // bump_role on a non-member is rejected with RoleNotFound.
+      // operatorD was revoked in C8, so operatorD is a non-member now.
+      const simBumpNonMember = await simCall(server, contractId, 'bump_role',
+        [symVal('operator'), addrVal(operatorDKp.publicKey())], ownerKp.publicKey());
+      debugRejection('C11-bump-nonmember', simBumpNonMember);
+      const bumpVerdict = judgeRejection(simBumpNonMember, 11); // RoleNotFound
+      if (!bumpVerdict.pass) { pass = false; msg += `bump_role non-member: ${bumpVerdict.message}; `; }
+      else msg += `bump_role(non-member) rejected with RoleNotFound ✔`;
+    } catch (err) {
+      pass = false;
+      msg = err.message;
+    }
+    recordCheck('C11', 'TTL', pass, msg);
+  } else {
+    skipCheck('C11', 'TTL', 'C2 failed or skipped');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Summary table
+  // ---------------------------------------------------------------------------
+  logSection('Summary');
+  let anyFail = false;
+  for (const c of checks) {
+    const status = c.pass === null ? 'SKIPPED' : c.pass ? 'PASS' : 'FAIL';
+    if (!c.pass && c.pass !== null) anyFail = true;
+    log(`  ${status.padEnd(7)} ${c.id}: ${c.label}`);
+    if (!c.pass) {
+      log(`         ${truncate(c.message, SUMMARY_MAX)}`);
+    }
+  }
+  log('');
+  if (anyFail) {
+    log('✖ Some checks FAILED — see above.');
+  } else {
+    log('✔ All executed checks passed.');
+  }
+  log('');
+  log('NOTE: This run does NOT constitute a security audit.');
+  log('      See docs/testnet.md for what this script proves and what it does not.');
+
+  await flushLog();
+  process.exit(anyFail ? 1 : 0);
+}
+
+main().catch(async (err) => {
+  log(`\n✖ Fatal error: ${err.message}`);
+  if (err.stack) log(err.stack);
+  await flushLog();
+  process.exit(1);
+});

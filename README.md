@@ -97,7 +97,7 @@ Soroban tests have a shortcut, `mock_all_auths`, that approves every signature. 
 ## Status and limits
 
 - **Not audited.** Treat it as a starting point and review it before using it with real funds.
-- **Not deployed on mainnet.** No test-network run has been recorded yet; that is planned as the next step and this README will be updated with the result.
+- **Not deployed on mainnet.** No test-network run has been recorded yet. A test-network harness is in `testnet/`; see [docs/testnet.md](docs/testnet.md) for what it checks and how to run it. The live run has not been recorded yet.
 - **Roles can expire from storage if nobody touches them.** Role entries live in persistent storage. Anyone can call `bump_role` to extend an existing role's lifetime; `bump_role` now also extends the per-role count and admin-role entries. Operators of a contract should do this for long-lived roles.
 - **Instance storage also expires.** The owner address, pause flag, and pending-transfer state all live in instance storage. Call `bump_instance` periodically to keep them alive.
 - **No on-chain member list.** The library keeps a count per role, not a list of members. To list members, read the events or use an indexer.
